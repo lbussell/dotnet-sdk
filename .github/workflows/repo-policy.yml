@@ -1,0 +1,27 @@
+name: Repository Policy
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_SESSIONID: gha-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  repo-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Self-test policy checks
+        shell: pwsh
+        run: ./eng/policy/Test-RepoPolicy.ps1 -SelfTest
+
+      - name: Check repository policy
+        shell: pwsh
+        run: ./eng/policy/Test-RepoPolicy.ps1

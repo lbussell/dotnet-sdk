@@ -1,0 +1,71 @@
+# Grandfathered Test-RepoPolicy.ps1 violations. Fix them and delete the line; never add lines to silence new code.
+containers-resource-key|src/Containers/Microsoft.NET.Build.Containers/LocalDaemons/ContainerRuntime.cs|=> new(Resource.FormatString(Strings.ContainerRuntimeProcessCreationFailed, GetCommandsForCurrentPlatform()));
+containers-resource-key|src/Containers/Microsoft.NET.Build.Containers/LocalDaemons/DockerCli.cs|throw new NotImplementedException(Resource.FormatString(Strings.ContainerRuntimeProcessCreationFailed, Commands));
+ignore-links-issue|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.NetCore.Analyzers/InteropServices/PlatformCompatibilityAnalyzerTests.cs|[TestMethod, Ignore("TODO need to be fixed: Test for for wrong arguments, not sure how to report the Compiler error diagnostic")]
+ignore-links-issue|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.NetCore.Analyzers/InteropServices/PlatformCompatibilityAnalyzerTests.GuardedCallsTests.cs|[TestMethod, Ignore("TODO: Analysis value not returned, needs to be fixed")]
+ignore-links-issue|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.NetCore.Analyzers/Performance/PreferIsEmptyOverCountTests.cs|[TestMethod, Ignore("Removed default support for all types but this scenario can be useful for .editorconfig")]
+ignore-links-issue|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.NetCore.Analyzers/Runtime/SealInternalTypesTests.cs|[TestMethod, Ignore("Changes are being applied to .g.cs file")]
+ignore-links-issue|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.NetCore.Analyzers/Security/ReviewCodeForSqlInjectionVulnerabilitiesTests.cs|[TestMethod, Ignore("Would be nice to distinguish between tainted and non-tainted elements in the List, but for now we taint the entire List from its construction. FxCop also has a false positive.")]
+ignore-links-issue|test/Compatibility/ApiDiff/Microsoft.DotNet.ApiDiff.Tests/Diff.Attribute.Tests.cs|[Ignore("Parameter attributes are not showing up in the syntax tree.")]
+ignore-links-issue|test/Compatibility/ApiDiff/Microsoft.DotNet.ApiDiff.Tests/Diff.Interface.Tests.cs|[Ignore("The resulting inheritance shows more than expected but not wrong, and does not show the nullability constraint")]
+ignore-links-issue|test/Microsoft.NET.Build.Tests/GivenThatWeWantToBuildALibrary.cs|[Ignore("We need new SDK packages with different assembly versions to build this (.38 and .39 have the same assembly version)")]
+ignore-links-issue|test/Microsoft.NET.Publish.Tests/GivenThatWeWantToPublishACppCliProject.cs|[Ignore("There is no publish error when using PackageReference support which is required for testing")]
+ignore-links-issue|test/Microsoft.TemplateEngine.Cli.UnitTests/ParserTests/TabCompletionTests.cs|[Ignore("doesn't work at the moment; it matches with legacy --language option which cannot be completed; to discuss how to avoid that")]
+ignore-links-issue|test/Microsoft.TemplateEngine.Cli.UnitTests/ParserTests/TabCompletionTests.cs|[Ignore("not valid behavior for parser, should suggest --interactive")]
+ignore-links-issue|test/Microsoft.TemplateEngine.Cli.UnitTests/ParserTests/TabCompletionTests.cs|[Ignore("not valid behavior for parser, should suggest --nuget-source")]
+ignore-links-issue|test/Microsoft.TemplateEngine.Cli.UnitTests/TemplateSearchCoordinatorTests.cs|[Ignore("Fails due to matching on template options is not implemented.")]
+ignore-links-issue|test/TemplateEngine/Microsoft.TemplateSearch.TemplateDiscovery.IntegrationTests/TemplateDiscoveryTests.cs|[Ignore("Template options filtering is not implemented.")]
+no-il-warning-pragma|src/Cli/dotnet/Commands/MSBuild/MSBuildForwardingApp.cs|#pragma warning disable IL3000 // Avoid accessing Assembly file path when publishing as a single file
+preprocessor-net-symbols|src/Cli/dotnet/Commands/Workload/Install/WorkloadInstallRecords/ReadOnlyWindowsWorkloadInstallationRecordRepository.cs|#if NETCOREAPP
+preprocessor-net-symbols|src/Cli/dotnet/Commands/Workload/Install/WorkloadInstallRecords/RegistryWorkloadInstallationRecordRepository.cs|#if NETCOREAPP
+preprocessor-net-symbols|src/Cli/dotnet/Commands/Workload/Install/WorkloadInstallRecords/WindowsWorkloadInstallationRecordReader.cs|#if NETCOREAPP
+preprocessor-net-symbols|src/Cli/dotnet/Commands/Workload/List/VisualStudioWorkloads.cs|#if NETCOREAPP
+preprocessor-net-symbols|src/Cli/dotnet/Installer/Windows/ElevationContextBase.cs|#if NETCOREAPP
+preprocessor-net-symbols|src/Cli/dotnet/Installer/Windows/InstallMessageDispatcher.cs|#if NETCOREAPP
+preprocessor-net-symbols|src/Cli/dotnet/Installer/Windows/Security/Signature.cs|#if NETCOREAPP
+preprocessor-net-symbols|src/Cli/Microsoft.DotNet.Cli.Utils/FrameworkDependencyFile.cs|#if NETCOREAPP
+preprocessor-net-symbols|src/Common/NullableAttributes.cs|#if !NETCOREAPP
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/src/Utilities/Compiler/Extensions/StringCompatExtensions.cs|#if !NETCOREAPP
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/src/Utilities/Compiler/HashUtilities.cs|#if !NETCOREAPP
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/src/Utilities/Compiler/Index.cs|#if !NETCOREAPP
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/src/Utilities/Compiler/NullableAttributes.cs|#if !NETCOREAPP
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/src/Utilities/Compiler/NullableAttributes.cs|#if !NETCOREAPP || NETCOREAPP3_1
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/src/Utilities/Compiler/Range.cs|#if !NETCOREAPP
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.CodeQuality.Analyzers/Maintainability/AvoidDeadConditionalCode_NullAnalysis.cs|#if NETCOREAPP
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.CodeQuality.Analyzers/Maintainability/AvoidDeadConditionalCode_ValueContentAnalysis.cs|#if NETCOREAPP
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.NetCore.Analyzers/Runtime/DoNotPassLiteralsAsLocalizedParametersTests.cs|#if !NETCOREAPP
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.NetCore.Analyzers/Runtime/ProvideCorrectArgumentsToFormattingMethodsTests.cs|#if NETCOREAPP
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.NetCore.Analyzers/Runtime/SpecifyStringComparisonTests.cs|#if !NETCOREAPP
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.NetCore.Analyzers/Runtime/SpecifyStringComparisonTests.cs|#if NETCOREAPP
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.NetCore.Analyzers/Runtime/SpecifyStringComparisonTests.cs|#if NETCOREAPP // 'string.GetHashCode(System.StringComparison)' overload does not exist in .NET Framework
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.NetCore.Analyzers/Runtime/SpecifyStringComparisonTests.cs|#if NETCOREAPP // 'string.IndexOf(char, System.StringComparison)' overload does not exist in .NET Framework
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.NetCore.Analyzers/Runtime/SpecifyStringComparisonTests.cs|#if NETCOREAPP // EndsWith(char) and StartsWith(char) overloads don't exist in .NET Framework 4.7.2
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.NetCore.Analyzers/Security/DataSetDataTableInSerializableTypeTests.cs|#if !NETCOREAPP
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.NetCore.Analyzers/Security/DoNotCallDangerousMethodsInDeserializationTests.cs|#if NETCOREAPP
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.NetCore.Analyzers/Security/DoNotUseInsecureDeserializerJsonNetWithoutBinderTests.cs|#if NETCOREAPP
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.NetCore.Analyzers/Security/DoNotUseInsecureSettingsForJsonNetTests.cs|#if NETCOREAPP
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Test.Utilities/AdditionalMetadataReferences.cs|#if !NETCOREAPP
+preprocessor-net-symbols|src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Test.Utilities/AdditionalMetadataReferences.cs|#if NETCOREAPP
+preprocessor-net-symbols|src/Resolvers/Microsoft.NET.Sdk.WorkloadManifestReader/WorkloadResolver.cs|#if !NETCOREAPP
+preprocessor-net-symbols|src/Tasks/Common/FileUtilities.MetadataReader.cs|#if NETCOREAPP || !EXTENSIONS
+preprocessor-net-symbols|src/Tasks/Microsoft.NET.Build.Extensions.Tasks/GetDependsOnNETStandard.netstandard.cs|#if NETCOREAPP
+preprocessor-net-symbols|test/Compatibility/Microsoft.DotNet.ApiSymbolExtensions.Tests/AssemblySymbolLoaderTests.cs|#if NETCOREAPP
+preprocessor-net-symbols|test/Microsoft.DotNet.Cli.Utils.Tests/DangerousFileDetectorTests.cs|#if NETCOREAPP
+preprocessor-net-symbols|test/Microsoft.NET.Build.Tests/GivenThatWeWantToBuildALibrary.cs|#if NETCOREAPP
+preprocessor-net-symbols|test/Microsoft.NET.Build.Tests/ProjectConfigurationDescriptionTest.cs|#if NETCOREAPP
+preprocessor-net-symbols|test/Microsoft.NET.Sdk.Publish.Tasks.Tests/Tasks/GenerateEFSQLScriptsTests.cs|#if NET472
+preprocessor-net-symbols|test/Microsoft.NET.TestFramework.MSTest/ConditionalTestAttributes.cs|#if NETCOREAPP
+preprocessor-net-symbols|test/Microsoft.NET.TestFramework/Attributes/RequiresSpecificFrameworkFactAttribute.cs|#if NETCOREAPP
+preprocessor-net-symbols|test/Microsoft.NET.TestFramework/Attributes/RequiresSpecificFrameworkTheoryAttribute.cs|#if NETCOREAPP
+preprocessor-net-symbols|test/Microsoft.NET.TestFramework/Commands/ComposeStoreCommand.cs|#if NETCOREAPP
+preprocessor-net-symbols|test/Microsoft.NET.TestFramework/EnvironmentInfo.cs|#if NETCOREAPP
+preprocessor-net-symbols|test/Microsoft.NET.TestFramework/SdkTestContext.cs|#if NETCOREAPP
+targets-use-netsdk-diagnostics|src/Tasks/Microsoft.NET.Build.Tasks/targets/GenerateDeps/GenerateDeps.proj|<Error Text="This project should not be restored" />
+targets-use-netsdk-diagnostics|src/Tasks/Microsoft.NET.Build.Tasks/targets/Microsoft.NET.CrossGen.targets|<Error Condition="!Exists('$(_AppleClang)')"
+targets-use-netsdk-diagnostics|src/Tasks/Microsoft.NET.Build.Tasks/targets/Microsoft.NET.CrossGen.targets|<Error Condition="!Exists('$(SysRoot)')"
+targets-use-netsdk-diagnostics|src/Tasks/Microsoft.NET.Build.Tasks/targets/Microsoft.NET.CrossGen.targets|<Error Condition="'$(_WhereXcrun)' != '0'"
+tests-use-dotnet-host-path|test/TemplateEngine/Microsoft.TemplateEngine.TestHelper/PackageManager.cs|var info = new ProcessStartInfo("dotnet", $"pack {absolutePath} -o {_packageLocation}")
+workflow-telemetry-session-id|.github/workflows/agentic-auto-upgrade.yml|missing gha DOTNET_CLI_TELEMETRY_SESSIONID
+workflow-telemetry-session-id|.github/workflows/check-markdown-links.yml|missing gha DOTNET_CLI_TELEMETRY_SESSIONID
+workflow-telemetry-session-id|eng/pipelines/report-green.yml|missing azdo DOTNET_CLI_TELEMETRY_SESSIONID
+workflow-telemetry-session-id|eng/pipelines/search-cache-pipeline.yml|missing azdo DOTNET_CLI_TELEMETRY_SESSIONID

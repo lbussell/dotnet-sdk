@@ -121,6 +121,29 @@ namespace Microsoft.NET.Build.Tasks.UnitTests
             }
         }
 
+        [TestMethod]
+        public void NewMessagesAreAppendedAndTheGuardCommentNamesTheLastOne()
+        {
+            var resxPath = Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)!, "Strings.resx");
+            var doc = XDocument.Load(resxPath);
+            var ns = doc.Root.Name.Namespace;
+
+            var lastData = doc.Root.Elements(ns + "data").Last();
+            var lastName = lastData.Attribute("name").Value;
+            var guard = doc.Root.Nodes().OfType<XComment>().Last().Value;
+            guard.Should().Contain($"The latest message added is {lastName}.",
+                because: "the guard comment must name the last <data> so that parallel PRs adding messages conflict");
+
+            int Code(XElement data)
+            {
+                var match = Regex.Match(data.Element(ns + "value").Value, "^NETSDK([0-9]{4}): ");
+                return match.Success ? int.Parse(match.Groups[1].Value) : 0;
+            }
+
+            Code(lastData).Should().Be(doc.Root.Elements(ns + "data").Max(Code),
+                because: "new messages are appended at the end of Strings.resx with the next unused NETSDK code");
+        }
+
         private static IEnumerable<(string key, string message)> GetMessages()
         {
             var set = Strings.ResourceManager.GetResourceSet(
