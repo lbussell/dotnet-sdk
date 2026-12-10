@@ -1,7 +1,6 @@
 ﻿// Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
-using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
 using System.Resources;
@@ -32,25 +31,29 @@ namespace Microsoft.NET.Build.Containers.Resources
         {
             string? resource = Manager.GetString(name, CultureInfo.CurrentUICulture);
 
-            Debug.Assert(resource != null, $"Resource with name {name} was not found");
+            if (resource is null)
+            {
+                throw new ArgumentException($"Resource with name '{name}' was not found. Pass nameof(Strings.<ResourceName>) rather than a localized string value.", nameof(name));
+            }
 
-            return resource ?? $"<{name}>";
+            return resource;
         }
 
         /// <summary>
         /// Looks up a resource value for a particular name and uses it as format. Looks in the CurrentUICulture, and if not found, all parent CultureInfos.
         /// </summary>
         /// <param name="name">Name of the resource.</param>
-        /// <returns>Localized formatted string or resource name if the resource isn't found.</returns>
+        /// <returns>Localized formatted string.</returns>
         public static string FormatString(string name, params object?[] args)
         {
             string? resource = Manager.GetString(name, CultureInfo.CurrentUICulture);
 
-            Debug.Assert(resource != null, $"Resource with name {name} was not found");
+            if (resource is null)
+            {
+                throw new ArgumentException($"Resource with name '{name}' was not found. Pass nameof(Strings.<ResourceName>) rather than a localized string value.", nameof(name));
+            }
 
-            return resource is null ?
-                $"<{name}>" :
-                string.Format(CultureInfo.CurrentCulture, resource, args);
+            return string.Format(CultureInfo.CurrentCulture, resource, args);
         }
     }
 }

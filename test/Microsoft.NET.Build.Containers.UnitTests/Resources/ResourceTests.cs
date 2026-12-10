@@ -24,6 +24,20 @@ namespace Microsoft.NET.Build.Containers.UnitTests.Resources
         }
 
         [TestMethod]
+        public void GetString_ThrowsForUnknownResourceKey()
+        {
+            Assert.ThrowsExactly<ArgumentException>(() => Resource.GetString("NonExistentKey"));
+            Assert.ThrowsExactly<ArgumentException>(() => Resource.GetString(Strings.ContainerRuntimeProcessCreationFailed));
+        }
+
+        [TestMethod]
+        public void FormatString_ThrowsForUnknownResourceKey()
+        {
+            Assert.ThrowsExactly<ArgumentException>(() => Resource.FormatString("NonExistentKey", 1));
+            Assert.ThrowsExactly<ArgumentException>(() => Resource.FormatString(Strings.ContainerRuntimeProcessCreationFailed, "docker/podman"));
+        }
+
+        [TestMethod]
         public void EnsureErrorCodeUniqueness()
         {
             ResourceSet? resourceSet = Resource.Manager.GetResourceSet(CultureInfo.InvariantCulture, true, true);

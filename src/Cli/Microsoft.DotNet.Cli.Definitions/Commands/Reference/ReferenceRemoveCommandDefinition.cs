@@ -31,6 +31,7 @@ internal abstract class ReferenceRemoveCommandDefinitionBase : Command
     public static Argument<IEnumerable<string>> CreateProjectPathArgument() => new(CommandDefinitionStrings.ReferenceRemoveProjectPathArgumentName)
     {
         Description = CommandDefinitionStrings.ReferenceRemoveProjectPathArgumentDescription,
+        HelpName = CommandDefinitionStrings.ReferenceRemoveProjectPathArgumentName,
         Arity = ArgumentArity.OneOrMore,
     };
 

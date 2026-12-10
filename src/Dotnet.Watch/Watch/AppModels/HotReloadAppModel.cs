@@ -16,7 +16,9 @@ internal abstract partial class HotReloadAppModel()
 
     public static string GetStartupHookPath(ProjectGraphNode project)
     {
-        var hookTargetFramework = project.GetTargetFrameworkVersion() is { Major: >= 10 } ? "net10.0" : "net6.0";
+        var hookTargetFramework = project.GetTargetFrameworkVersion() is { Major: >= 10 }
+            ? HotReloadTargetFrameworks.AgentV10
+            : HotReloadTargetFrameworks.AgentV6;
         return GetInjectedAssemblyPath(hookTargetFramework, "Microsoft.Extensions.DotNetDeltaApplier");
     }
 

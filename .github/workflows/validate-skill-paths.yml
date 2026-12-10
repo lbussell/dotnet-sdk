@@ -37,3 +37,6 @@ jobs:
             }
             exit 1
           }
+
+      - name: Check repository conventions
+        run: node --test .github/scripts/repo-conventions.test.js

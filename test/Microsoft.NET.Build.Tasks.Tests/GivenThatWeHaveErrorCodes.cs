@@ -121,6 +121,24 @@ namespace Microsoft.NET.Build.Tasks.UnitTests
             }
         }
 
+        [TestMethod]
+        public void TrailingLatestMessageCommentMatchesLastEntry()
+        {
+            var resxPath = Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)!, "Strings.resx");
+            var doc = XDocument.Load(resxPath);
+            var ns = doc.Root.Name.Namespace;
+
+            var lastDataName = doc.Root.Elements(ns + "data").Last().Attribute("name").Value;
+            var trailingComment = doc.Root.Nodes().OfType<XComment>().LastOrDefault()?.Value ?? string.Empty;
+            var match = Regex.Match(trailingComment, @"The latest message added is (\w+)\.");
+
+            match.Success.Should().BeTrue(
+                because: "Strings.resx must end with the guard comment '<!-- The latest message added is <Name>. ... -->' to force merge conflicts on concurrent NETSDK code additions.");
+            match.Groups[1].Value.Should().Be(
+                lastDataName,
+                because: "the trailing latest-message guard comment in Strings.resx must match the last <data> element.");
+        }
+
         private static IEnumerable<(string key, string message)> GetMessages()
         {
             var set = Strings.ResourceManager.GetResourceSet(

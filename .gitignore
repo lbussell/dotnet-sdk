@@ -51,7 +51,7 @@ BenchmarkDotNet.Artifacts/
 **/*.trx
 /TestResults
 **/TestResults
-/test/dotnet.Tests/CompletionTests/snapshots/**/**.received.*
+**/*.received.*
 
 # Live Unit Testing
 *.lutconfig

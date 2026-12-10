@@ -16,7 +16,7 @@ internal abstract class WebApplicationAppModel(DotNetWatchContext context) : Hot
 
     // This needs to be in sync with the version the browser tools hosting startup is compiled against.
     private static readonly Version s_minimumSupportedVersion = Versions.Version6_0;
-    private const string MiddlewareTargetFramework = "net6.0";
+    private const string MiddlewareTargetFramework = HotReloadTargetFrameworks.MiddlewareV6;
 
     public DotNetWatchContext Context => context;
 

@@ -41,4 +41,17 @@
   </ItemGroup>
 
   <Import Project="$(RepoRoot)src\Cli\Microsoft.DotNet.Cli.Resources.Generator\Microsoft.DotNet.Cli.Resources.Generator.targets" />
+
+  <Target Name="_VerifyLightweightDependencies" BeforeTargets="CoreCompile">
+    <ItemGroup>
+      <_ForbiddenCliDefinitionReference Include="@(ReferencePath)"
+                                        Condition="$([System.String]::Copy('%(Filename)').StartsWith('Microsoft.Build', System.StringComparison.OrdinalIgnoreCase))
+                                                   or $([System.String]::Copy('%(Filename)').StartsWith('Microsoft.TemplateEngine', System.StringComparison.OrdinalIgnoreCase))
+                                                   or '%(Filename)' == 'NuGet.Protocol'
+                                                   or '%(Filename)' == 'NuGet.Packaging'
+                                                   or '%(Filename)' == 'NuGet.Commands'" />
+    </ItemGroup>
+    <Error Condition="'@(_ForbiddenCliDefinitionReference)' != ''"
+           Text="Microsoft.DotNet.Cli.Definitions must stay lightweight and AOT-safe; remove forbidden reference(s): @(_ForbiddenCliDefinitionReference->'%(Filename)', ', ')." />
+  </Target>
 </Project>

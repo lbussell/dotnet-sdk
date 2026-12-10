@@ -1,5 +1,6 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
+  <Import Project="TargetFrameworks.props" />
   <Import Project="..\AspireService\Microsoft.WebTools.AspireService.projitems" Label="Shared" />
   <Import Project="..\HotReloadAgent.PipeRpc\Microsoft.DotNet.HotReload.Agent.PipeRpc.projitems" Label="Shared" />
   <Import Project="..\HotReloadAgent.Data\Microsoft.DotNet.HotReload.Agent.Data.projitems" Label="Shared" />
@@ -41,5 +42,38 @@
     <Compile Include="..\..\Common\FileBasedProgramDefaults.cs" Link="Common\FileBasedProgramDefaults.cs" />
     <ProjectReference Include="$(ProjectToolsProjectDir)Microsoft.DotNet.ProjectTools.csproj" />
   </ItemGroup>
+
+  <Target Name="_GenerateHotReloadTargetFrameworks" BeforeTargets="CoreCompile">
+    <PropertyGroup>
+      <_HotReloadTargetFrameworksFile>$(IntermediateOutputPath)HotReloadTargetFrameworks.g.cs</_HotReloadTargetFrameworksFile>
+    </PropertyGroup>
+    <ItemGroup>
+      <_HotReloadTargetFrameworksLines Include="// &lt;auto-generated/&gt;" />
+      <_HotReloadTargetFrameworksLines Include="namespace Microsoft.DotNet.Watch%3B" />
+      <_HotReloadTargetFrameworksLines Include="internal static class HotReloadTargetFrameworks" />
+      <_HotReloadTargetFrameworksLines Include="{" />
+      <_HotReloadTargetFrameworksLines Include="    public const string AgentV6 = &quot;$(AgentTargetFrameworkV6)&quot;%3B" />
+      <_HotReloadTargetFrameworksLines Include="    public const string AgentV10 = &quot;$(AgentTargetFrameworkV10)&quot;%3B" />
+      <_HotReloadTargetFrameworksLines Include="    public const string MiddlewareV6 = &quot;$(MiddlewareTargetFrameworkV6)&quot;%3B" />
+      <_HotReloadTargetFrameworksLines Include="}" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(_HotReloadTargetFrameworksFile)"
+                      Lines="@(_HotReloadTargetFrameworksLines)"
+                      Overwrite="true"
+                      WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <Compile Include="$(_HotReloadTargetFrameworksFile)" />
+      <FileWrites Include="$(_HotReloadTargetFrameworksFile)" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="_VerifyNoConsoleUIDependencies" BeforeTargets="CoreCompile">
+    <ItemGroup>
+      <_ForbiddenWatchReference Include="@(ReferencePath)"
+                                Condition="$([System.String]::Copy('%(Filename)').StartsWith('Spectre.Console', System.StringComparison.OrdinalIgnoreCase))" />
+    </ItemGroup>
+    <Error Condition="'@(_ForbiddenWatchReference)' != ''"
+           Text="Microsoft.DotNet.HotReload.Watch must stay headless and cannot reference console UI assemblies: @(_ForbiddenWatchReference->'%(Filename)', ', ')." />
+  </Target>
 
 </Project>
