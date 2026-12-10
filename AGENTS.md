@@ -13,7 +13,7 @@ the checks cannot catch.
 - Run tests with `.\.dotnet\dotnet scripts\RunTests.cs -- --project <csproj> [--filter <expr>]`
   (see `--help`). It keeps the TRX and binlog; hand-written `dotnet test` can silently run
   nothing.
-- Before finishing, run `pwsh eng/policy/Test-RepoPolicy.ps1`; CI enforces it.
+- Before finishing, run `pwsh eng/policy/Test-RepoPolicy.ps1 -BaseRef <base-commit>`; CI enforces it.
 
 ## Judgment the checks cannot make
 

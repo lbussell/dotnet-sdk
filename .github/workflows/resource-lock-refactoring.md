@@ -136,7 +136,6 @@ pull request open at a time.
 
 Read these files before selecting a candidate:
 
-- `test/AGENTS.md`
 - `test/Directory.Build.props`
 - `.github/workflows/shared/parallel-safety-audit-shared.md`, especially Step 0,
   the finding taxonomy in Step 1, and declaration reconciliation in category C

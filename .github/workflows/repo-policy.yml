@@ -16,6 +16,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0 # Diff-based checks compare against the PR base.
+          filter: blob:none
           persist-credentials: false
 
       - name: Self-test policy checks
@@ -24,4 +26,6 @@ jobs:
 
       - name: Check repository policy
         shell: pwsh
-        run: ./eng/policy/Test-RepoPolicy.ps1
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: ./eng/policy/Test-RepoPolicy.ps1 -BaseRef $env:PR_BASE_SHA

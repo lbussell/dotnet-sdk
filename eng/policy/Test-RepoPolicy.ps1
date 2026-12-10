@@ -19,6 +19,8 @@ pwsh eng/policy/Test-RepoPolicy.ps1 -SelfTest
 param(
     [string]$RepoRoot,
     [string]$BaselinePath,
+    # Enables diff-based checks against this commit (CI passes the PR base).
+    [string]$BaseRef,
     [switch]$UpdateBaseline,
     [switch]$SelfTest
 )
@@ -276,6 +278,37 @@ $Checks['agent-docs-no-hardcoded-tfm'] = @{
     Run  = { Find-Matches $AgentDocPathspecs 'net1' '\bnet1\d\.0\b' }
 }
 
+function Test-Utf8Bom([byte[]]$Bytes) { $Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF }
+
+function Get-BlobPrefix([string]$Ref, [string]$Path) {
+    $psi = [Diagnostics.ProcessStartInfo]::new('git')
+    foreach ($a in @('-C', $script:Root, 'cat-file', 'blob', "${Ref}:$Path")) { $psi.ArgumentList.Add($a) }
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $proc = [Diagnostics.Process]::Start($psi)
+    $buffer = [byte[]]::new(3)
+    $read = $proc.StandardOutput.BaseStream.Read($buffer, 0, 3)
+    $proc.StandardOutput.BaseStream.CopyTo([IO.Stream]::Null)
+    $proc.WaitForExit()
+    $buffer[0..([Math]::Max(0, $read - 1))]
+}
+
+$Checks['utf8-bom-preserved'] = @{
+    Rule = 'Edits keep an existing UTF-8 byte order mark; editors and agent tools often drop it, which churns the whole file.'
+    Fix  = 'Restore the BOM (EF BB BF) at the start of the file. Only checked with -BaseRef.'
+    Run  = {
+        if (-not $script:BaseRef) { return }
+        foreach ($f in @(git -C $script:Root diff --name-only --diff-filter=M $script:BaseRef 2>$null)) {
+            $full = Join-Path $script:Root $f
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
+            $stream = [IO.File]::OpenRead($full)
+            try { $buffer = [byte[]]::new(3); $read = $stream.Read($buffer, 0, 3) } finally { $stream.Dispose() }
+            if ((Test-Utf8Bom (Get-BlobPrefix $script:BaseRef $f)) -and -not (Test-Utf8Bom $buffer[0..([Math]::Max(0, $read - 1))])) { New-Violation $f 1 'UTF-8 BOM removed' }
+        }
+    }
+}
+
 function Invoke-Checks([string[]]$Only) {
     foreach ($id in $Checks.Keys) {
         if ($Only -and $id -notin $Only) { continue }
@@ -309,6 +342,7 @@ if ($SelfTest) {
         @{ Id = 'watch-library-headless'; Path = 'src/Dotnet.Watch/Watch/A.cs'; Bad = 'using Spectre.Console;'; Good = 'using System.Console;' }
         @{ Id = 'tasks-multithreadable-attribute'; Path = 'src/Tasks/A/T.cs'; Bad = 'public class T : TaskBase, IMultiThreadableTask {}'; Good = "[MSBuildMultiThreadableTask]`npublic class T : TaskBase, IMultiThreadableTask {}" }
         @{ Id = 'agent-docs-paths-exist'; Path = 'src/A/AGENTS.md'; Bad = 'See `src/Does/Not/Exist.cs`.'; Good = 'See `src/A/AGENTS.md`.' }
+        @{ Id = 'utf8-bom-preserved'; Path = 'src/A/A.cs'; Base = "$([char]0xFEFF)class A { }"; Bad = 'class A { int x; }'; Good = "$([char]0xFEFF)class A { int x; }" }
         @{ Id = 'agent-docs-no-hardcoded-tfm'; Path = 'src/A/AGENTS.md'; Bad = 'Look in artifacts/bin/X/Debug/net12.0.'; Good = 'Look in artifacts/bin/X/Debug/<tfm>.' }
     )
     $failures = 0
@@ -316,11 +350,19 @@ if ($SelfTest) {
         foreach ($kind in 'Bad', 'Good') {
             $tmp = Join-Path ([IO.Path]::GetTempPath()) ('repopolicy-' + [guid]::NewGuid().ToString('n'))
             New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+            git -C $tmp init -q 2>$null
+            $script:BaseRef = $null
+            if ($s.ContainsKey('Base')) {
+                New-Item -ItemType Directory -Path (Join-Path $tmp (Split-Path $s.Path -Parent)) -Force | Out-Null
+                [IO.File]::WriteAllText((Join-Path $tmp $s.Path), $s.Base + "`n")
+                git -C $tmp add -A 2>$null
+                git -C $tmp -c user.name=t -c user.email=t@t commit -q -m base 2>$null
+                $script:BaseRef = 'HEAD'
+            }
             if ($null -ne $s[$kind]) {
                 New-Item -ItemType Directory -Path (Join-Path $tmp (Split-Path $s.Path -Parent)) -Force | Out-Null
                 [IO.File]::WriteAllText((Join-Path $tmp $s.Path), $s[$kind] + "`n")
             }
-            git -C $tmp init -q 2>$null
             git -C $tmp add -A 2>$null
             $script:Root = $tmp
             $found = @(Invoke-Checks @($s.Id))
@@ -337,6 +379,7 @@ if ($SelfTest) {
 
 $script:Root = if ($RepoRoot) { (Resolve-Path $RepoRoot).Path } else { (git -C $PSScriptRoot rev-parse --show-toplevel).Trim() }
 if (-not $BaselinePath) { $BaselinePath = Join-Path $PSScriptRoot 'RepoPolicy.baseline.txt' }
+$script:BaseRef = $BaseRef
 
 $violations = @(Invoke-Checks)
 if ($UpdateBaseline) {

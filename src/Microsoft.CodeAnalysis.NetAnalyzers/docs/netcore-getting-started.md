@@ -4,11 +4,8 @@ The `CA####` analyzers live in `src/Microsoft.CodeAnalysis.NetAnalyzers`, migrat
 `dotnet/sdk` from the retired `dotnet/roslyn-analyzers` repo. PRs target `dotnet/sdk`;
 servicing fixes target the relevant `release/<major>.<minor>.<band>xx` branch.
 
-For the step-by-step authoring workflow — ID allocation, resource strings, release
-tracking, tests — use the
-[`add-net-analyzer`](../../../.agents/skills/add-net-analyzer/SKILL.md) skill and
-[`AGENTS.md`](../AGENTS.md). This document covers the parts that skill doesn't: the
-definition of done, and validating a rule against real code.
+Allocate new IDs with [`NextDiagnosticId.cs`](../../../scripts/NextDiagnosticId.cs). This document
+covers the definition of done and validating a rule against real code.
 
 ## Background reading
 
