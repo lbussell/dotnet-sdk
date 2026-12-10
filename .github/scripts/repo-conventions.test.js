@@ -302,16 +302,24 @@ test("NetAnalyzers AnalyzerReleases.*.md documentation links match row rule IDs 
     const releaseFiles = walkFiles(analyzersSrc, (p) => /AnalyzerReleases\.(Shipped|Unshipped)\.md$/.test(p));
     const linkViolations = [];
     const rangeViolations = [];
+    const orderViolations = [];
 
     for (const file of releaseFiles)
     {
         const isUnshipped = file.endsWith("AnalyzerReleases.Unshipped.md");
         const lines = readFileSync(file, "utf8").split(/\r?\n/);
+        let prevUnshippedNum = -1;
+        const seenUnshipped = new Set();
+
         for (let i = 0; i < lines.length; i++)
         {
             const rowMatch = lines[i].match(/^(CA(\d{4}))\s*\|/);
             if (!rowMatch)
             {
+                if (isUnshipped && lines[i].startsWith("### "))
+                {
+                    prevUnshippedNum = -1;
+                }
                 continue;
             }
             const ruleId = rowMatch[1];
@@ -323,13 +331,99 @@ test("NetAnalyzers AnalyzerReleases.*.md documentation links match row rule IDs 
                 linkViolations.push(`${rel(file)}:${i + 1}: row ${ruleId} links to '${docMatch[1]}'`);
             }
 
-            if (isUnshipped && !ranges.some(([start, end]) => ruleNum >= start && ruleNum <= end))
+            if (isUnshipped)
             {
-                rangeViolations.push(`${rel(file)}:${i + 1}: ${ruleId} is outside allocated ranges in DiagnosticCategoryAndIdRanges.txt`);
+                if (!ranges.some(([start, end]) => ruleNum >= start && ruleNum <= end))
+                {
+                    rangeViolations.push(`${rel(file)}:${i + 1}: ${ruleId} is outside allocated ranges in DiagnosticCategoryAndIdRanges.txt`);
+                }
+                if (seenUnshipped.has(ruleId))
+                {
+                    orderViolations.push(`${rel(file)}:${i + 1}: duplicate rule ID ${ruleId}`);
+                }
+                seenUnshipped.add(ruleId);
+                if (ruleNum < prevUnshippedNum)
+                {
+                    orderViolations.push(`${rel(file)}:${i + 1}: ${ruleId} is out of ascending order after CA${String(prevUnshippedNum).padStart(4, "0")}`);
+                }
+                prevUnshippedNum = ruleNum;
             }
         }
     }
 
     assert.deepEqual(linkViolations, [], `AnalyzerReleases documentation link ID mismatches:\n${linkViolations.join("\n")}`);
     assert.deepEqual(rangeViolations, [], `Unshipped CA IDs missing from DiagnosticCategoryAndIdRanges.txt:\n${rangeViolations.join("\n")}`);
+    assert.deepEqual(orderViolations, [], `AnalyzerReleases.Unshipped.md ordering/duplicate issues:\n${orderViolations.join("\n")}`);
+});
+
+test("every .resx string key with sibling xlf/ files is synced to xlf trans-units", () =>
+{
+    const resxFiles = walkFiles(path.join(repoRoot, "src"), (p) => p.endsWith(".resx"));
+    const violations = [];
+
+    for (const resxPath of resxFiles)
+    {
+        const dir = path.dirname(resxPath);
+        const base = path.basename(resxPath, ".resx");
+        const xlfDir = path.join(dir, "xlf");
+        const sampleXlf = path.join(xlfDir, `${base}.cs.xlf`);
+        if (!readdirSync(dir).includes("xlf"))
+        {
+            continue;
+        }
+        let xlfFiles;
+        try
+        {
+            xlfFiles = readdirSync(xlfDir).filter((f) => f.startsWith(`${base}.`) && f.endsWith(".xlf"));
+        }
+        catch
+        {
+            continue;
+        }
+        if (xlfFiles.length === 0)
+        {
+            continue;
+        }
+
+        const resxXml = readFileSync(resxPath, "utf8").replace(/<!--[\s\S]*?-->/g, "");
+        const resxKeys = [];
+        const dataRe = /<data\s+([^>]+)>([\s\S]*?)<\/data>/g;
+        let m;
+        while ((m = dataRe.exec(resxXml)) !== null)
+        {
+            const attrs = m[1];
+            const body = m[2];
+            // Skip ResXFileRef / non-string binary items and entire-string {Locked} entries excluded by XliffTasks
+            if (/\b(?:type|mimetype)\s*=/.test(attrs) || /<comment>[^<]*\{Locked\}[^<]*<\/comment>/.test(body))
+            {
+                continue;
+            }
+            const nameMatch = attrs.match(/\bname="([^"]+)"/);
+            if (nameMatch)
+            {
+                resxKeys.push(nameMatch[1]);
+            }
+        }
+
+        for (const xlfName of xlfFiles)
+        {
+            const xlfContent = readFileSync(path.join(xlfDir, xlfName), "utf8");
+            const transUnits = new Set();
+            const tuRe = /<trans-unit\s+[^>]*\bid="([^"]+)"/g;
+            let tm;
+            while ((tm = tuRe.exec(xlfContent)) !== null)
+            {
+                transUnits.add(tm[1]);
+            }
+
+            const missing = resxKeys.filter((k) => !transUnits.has(k));
+            if (missing.length > 0)
+            {
+                violations.push(`${rel(path.join(xlfDir, xlfName))}: missing ${missing.length} key(s) from ${path.basename(resxPath)} (run /t:UpdateXlf): ${missing.slice(0, 5).join(", ")}`);
+                break;
+            }
+        }
+    }
+
+    assert.deepEqual(violations, [], `Out-of-sync .xlf files detected:\n${violations.join("\n")}`);
 });

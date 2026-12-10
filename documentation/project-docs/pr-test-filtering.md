@@ -155,10 +155,8 @@ scope into concrete project paths with:
 ```
 
 The command writes one repo-relative `Targeted test project:` line for each project
-matched by the scope's `TestProjects` globs. Run those projects individually so a
-failure identifies the affected project. The
-[`run-tests`](../../.agents/skills/run-tests/SKILL.md) agent skill provides the
-runner and fallback mappings for change areas that do not yet have a `ConditionalTestScope`.
+matched by the scope's `TestProjects` globs. Run those projects individually with
+[`scripts/RunTests.cs`](../../scripts/RunTests.cs) so a failure identifies the affected project.
 
 If a changed file matches `GlobalTriggerPaths`, do not use an individual conditional
 scope to claim complete coverage: PR validation deliberately runs all tests for those
@@ -167,12 +165,8 @@ shared changes.
 ## Adding a new scope
 
 1. Add a `<ConditionalTestScope>` item in `test/ConditionalTests.props`.
-2. Reconcile the fallback table in the
-   [`run-tests`](../../.agents/skills/run-tests/SKILL.md) agent skill. Remove an
-   entry when the new scope now covers that area, or update it if test-project ownership
-   changed. Do not copy configured mappings into the fallback table.
-3. The evaluation script and `UnitTests.proj` are generic and require no per-scope
-   changes.
+2. The evaluation script (`scripts/EvaluateConditionalTestScopes.cs`) and `UnitTests.proj`
+   are generic and require no per-scope changes.
 
 Example:
 
@@ -253,10 +247,10 @@ too coarse, it can be tuned later — see [Future enhancements](#future-enhancem
 ## Design principles
 
 - **Single source of truth**: `test/ConditionalTests.props` defines everything about a
-  scope — trigger paths, projects, and conditions. The
-  [`run-tests`](../../.agents/skills/run-tests/SKILL.md) skill reads these mappings
-  directly; its separate fallback table contains only common unscoped areas and must be
-  reconciled when scopes or test-project ownership change.
+  scope — trigger paths, projects, and conditions.
+  [`scripts/EvaluateConditionalTestScopes.cs`](../../scripts/EvaluateConditionalTestScopes.cs)
+  reads these mappings directly for both PR validation and local targeted runs via
+  [`scripts/RunTests.cs`](../../scripts/RunTests.cs).
 - **Safe by default**: when in doubt, tests run. The system only skips tests when it has
   positive evidence that no relevant files changed.
 - **No extra build legs**: filtering happens within the existing build/test pipeline.

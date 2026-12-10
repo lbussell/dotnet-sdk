@@ -80,10 +80,9 @@ Keep provider registration, platform checks, and regression tests synchronized w
 Measure the native library with the same RID, configuration, toolchain, and feature
 settings before and after a change. Record actual file bytes separately from
 `.mstat` accounted contributions. Inspect the generated dependency graph to verify
-the expected roots disappeared. Run clean product/test closure builds, native
-tests, and relevant `dn` managed/AOT parity checks on each affected OS.
-Use the [AOT command skill](../../../.agents/skills/add-dotnet-aot-command/SKILL.md)
-for the validation ladder and retain build binlogs.
+the expected roots disappeared. Run clean product/test closure builds, native tests (`test/dotnet-aot.Tests/run-aot-tests.ps1`),
+and relevant `dn` managed/AOT parity checks (`src/Cli/dn/run-dn.ps1`) on each affected OS,
+retaining build binlogs.
 
 ## Motivation
 

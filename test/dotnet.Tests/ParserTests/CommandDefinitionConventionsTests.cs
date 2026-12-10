@@ -83,6 +83,30 @@ public class CommandDefinitionConventionsTests
         Assert.IsEmpty(violations, $"Symbols with dynamic completion sources must declare HelpName so help does not invoke completions:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
     }
 
+    [TestMethod]
+    public void VisibleOptionsWithDefaultDoNotDuplicateDefaultInDescription()
+    {
+        List<string> violations = [];
+
+        foreach ((string commandPath, Command command) in EnumerateCommands(new DotNetCommandDefinition()))
+        {
+            foreach (Option option in command.Options)
+            {
+                if (option.Hidden || !option.HasDefaultValue || string.IsNullOrWhiteSpace(option.Description))
+                {
+                    continue;
+                }
+
+                if (option.Description.Contains("[default:", StringComparison.OrdinalIgnoreCase))
+                {
+                    violations.Add($"{commandPath} option {option.Name}: '{option.Description}'");
+                }
+            }
+        }
+
+        Assert.IsEmpty(violations, $"Options with HasDefaultValue should not hardcode '[default:' in Description because System.CommandLine appends it automatically:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
+    }
+
     private static IEnumerable<(string Path, Command Command)> EnumerateCommands(Command root, string prefix = "")
     {
         string currentPath = string.IsNullOrEmpty(prefix) ? root.Name : $"{prefix} {root.Name}";
