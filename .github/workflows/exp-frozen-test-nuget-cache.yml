@@ -1,0 +1,359 @@
+name: "Exp 5: Frozen Test NuGet Cache + MethodLevel Parallelism"
+
+on:
+  push:
+    branches:
+      - 'exp/gha-frozen-test-nuget-cache'
+
+env:
+  DOTNET_CLI_TELEMETRY_SESSIONID: gha-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 1
+  DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: 0
+  DOTNET_INSTALL_TEST_RUNTIMES: false
+  TEST_PROJECT: test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj
+  TEST_FILTER: "FullyQualifiedName~GivenThatWeWantToBuildALibrary|FullyQualifiedName~GivenThatWeWantToControlGeneratedAssemblyInfo|FullyQualifiedName~GivenThatWeWantToFloatWarningLevels"
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Restore frozen test NuGet cache
+        id: restore-test-pkgs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: artifacts/.nuget/packages
+          key: exp5-testnuget-testpkgs-v1-${{ hashFiles('global.json', 'eng/Version.Details.props', 'NuGet.config') }}
+
+      - name: Configure environment and show cache status
+        shell: bash
+        run: |
+          echo "NUGET_PACKAGES=$RUNNER_TEMP/build-nuget-packages" >> "$GITHUB_ENV"
+          echo "CPUs: $(nproc)"
+          echo "Cache hit: ${{ steps.restore-test-pkgs.outputs.cache-hit }}"
+          if [ -d "artifacts/.nuget/packages" ]; then
+            echo "Restored artifacts/.nuget/packages size: $(du -sh artifacts/.nuget/packages | cut -f1)"
+            echo "Restored top-level packages: $(find artifacts/.nuget/packages -mindepth 1 -maxdepth 1 -type d | wc -l)"
+          else
+            echo "artifacts/.nuget/packages does not exist yet (cold cache)."
+          fi
+
+      - name: Build lean runnable SDK (redist)
+        shell: bash
+        run: |
+          set -euo pipefail
+          start_ms=$(date +%s%3N)
+          ./build.sh \
+            --projects "$PWD/src/Layout/redist/redist.csproj" \
+            /p:SkipUsingCrossgen=true \
+            /p:SkipBuildingInstallers=true \
+            /p:SkipBuildingArchives=true \
+            /p:_ShouldPublishDotnetAot=false
+          end_ms=$(date +%s%3N)
+          echo "Lean redist build elapsed: $(( (end_ms - start_ms) / 1000 )).$(printf '%03d' $(( (end_ms - start_ms) % 1000 )))s"
+          ls -la artifacts/bin/redist/Debug/dotnet/dotnet
+          ./artifacts/bin/redist/Debug/dotnet/dotnet --info | head -n 20
+
+      - name: Build Microsoft.NET.Build.Tests (ClassLevel) and prepare test root
+        id: build-tests-classlevel
+        shell: bash
+        run: |
+          set -euo pipefail
+          start_ms=$(date +%s%3N)
+          ./.dotnet/dotnet build "$TEST_PROJECT" -c Debug --nologo
+          end_ms=$(date +%s%3N)
+          echo "Test project build (ClassLevel) elapsed: $(( (end_ms - start_ms) / 1000 )).$(printf '%03d' $(( (end_ms - start_ms) % 1000 )))s"
+
+          target_path=$(./.dotnet/dotnet msbuild "$TEST_PROJECT" -nologo -getProperty:TargetPath -p:Configuration=Debug | tr -d '\r')
+          echo "target_path=$target_path" >> "$GITHUB_OUTPUT"
+          echo "TargetPath: $target_path"
+          ls -la "$target_path"
+
+          echo "Generated Parallelize attribute (ClassLevel):"
+          grep -rn "Parallelize" artifacts/obj/ | grep -i "Microsoft.NET.Build.Tests" || true
+
+          # Save redist-generated global.json so we can reset artifacts/tmp/Debug/testing cleanly between configs
+          mkdir -p "$RUNNER_TEMP/test-root-template"
+          cp artifacts/tmp/Debug/testing/global.json "$RUNNER_TEMP/test-root-template/global.json"
+          cp test/Common/Empty.props "$RUNNER_TEMP/test-root-template/Directory.Build.props"
+          cp test/Common/Empty.targets "$RUNNER_TEMP/test-root-template/Directory.Build.targets"
+          cp test/Common/.editorconfig "$RUNNER_TEMP/test-root-template/.editorconfig"
+          cp NuGet.config "$RUNNER_TEMP/test-root-template/NuGet.stock.config"
+
+          cat > "$RUNNER_TEMP/test-root-template/NuGet.offline.config" <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="frozen-test-cache" value="$PWD/artifacts/.nuget/packages" />
+            </packageSources>
+          </configuration>
+          EOF
+
+          cat > "$RUNNER_TEMP/run_bench.sh" <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          label="$1"
+          target_path="$2"
+          nuget_mode="$3"   # stock | offline
+          cache_mode="$4"   # cold | warm
+
+          results_dir="$RUNNER_TEMP/bench-results/$label"
+          mkdir -p "$results_dir"
+
+          # Shut down build servers from prior config so each benchmark starts clean
+          ./artifacts/bin/redist/Debug/dotnet/dotnet build-server shutdown || true
+
+          if [ "$cache_mode" = "cold" ]; then
+            rm -rf artifacts/.nuget/packages
+            mkdir -p artifacts/.nuget/packages
+          fi
+
+          # Reset test execution directory while keeping the 5 required root files
+          rm -rf artifacts/tmp/Debug/testing
+          mkdir -p artifacts/tmp/Debug/testing
+          cp "$RUNNER_TEMP/test-root-template/global.json" artifacts/tmp/Debug/testing/global.json
+          cp "$RUNNER_TEMP/test-root-template/Directory.Build.props" artifacts/tmp/Debug/testing/Directory.Build.props
+          cp "$RUNNER_TEMP/test-root-template/Directory.Build.targets" artifacts/tmp/Debug/testing/Directory.Build.targets
+          cp "$RUNNER_TEMP/test-root-template/.editorconfig" artifacts/tmp/Debug/testing/.editorconfig
+          if [ "$nuget_mode" = "offline" ]; then
+            cp "$RUNNER_TEMP/test-root-template/NuGet.offline.config" artifacts/tmp/Debug/testing/NuGet.config
+          else
+            cp "$RUNNER_TEMP/test-root-template/NuGet.stock.config" artifacts/tmp/Debug/testing/NuGet.config
+          fi
+
+          # Isolate NuGet HTTP/plugins/scratch caches and CLI home per config
+          http_cache="$RUNNER_TEMP/nuget-http-$label"
+          plugins_cache="$RUNNER_TEMP/nuget-plugins-$label"
+          scratch_dir="$RUNNER_TEMP/nuget-scratch-$label"
+          cli_home="$RUNNER_TEMP/cli-home-$label"
+          rm -rf "$http_cache" "$plugins_cache" "$scratch_dir" "$cli_home"
+          mkdir -p "$http_cache" "$plugins_cache" "$scratch_dir" "$cli_home"
+
+          echo "=== Running $label (nuget=$nuget_mode, cache=$cache_mode) ==="
+          echo "Pre-run artifacts/.nuget/packages: $(du -sh artifacts/.nuget/packages 2>/dev/null || echo '0')"
+
+          start_ms=$(date +%s%3N)
+          set +e
+          NUGET_HTTP_CACHE_PATH="$http_cache" \
+          NUGET_PLUGINS_CACHE_PATH="$plugins_cache" \
+          NUGET_SCRATCH="$scratch_dir" \
+          DOTNET_CLI_HOME="$cli_home" \
+          ./.dotnet/dotnet exec "$target_path" \
+            --filter "$TEST_FILTER" \
+            --report-trx \
+            --report-trx-filename "$label.trx" \
+            --results-directory "$results_dir" \
+            > "$results_dir/stdout.log" 2>&1
+          exit_code=$?
+          set -e
+          end_ms=$(date +%s%3N)
+          elapsed_ms=$((end_ms - start_ms))
+
+          echo "Exit code: $exit_code"
+          echo "Wall-clock: $((elapsed_ms / 1000)).$(printf '%03d' $((elapsed_ms % 1000)))s"
+          echo "Post-run artifacts/.nuget/packages: $(du -sh artifacts/.nuget/packages 2>/dev/null || echo '0')"
+          echo "Post-run package dirs: $(find artifacts/.nuget/packages -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)"
+          echo "Post-run file count: $(find artifacts/.nuget/packages -type f 2>/dev/null | wc -l)"
+
+          python3 - "$label" "$results_dir/$label.trx" "$elapsed_ms" "$exit_code" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          from datetime import datetime
+          from collections import defaultdict
+
+          label, trx_path, elapsed_ms, exit_code = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+          try:
+              tree = ET.parse(trx_path)
+          except Exception as e:
+              print(f"[{label}] Could not parse TRX {trx_path}: {e}")
+              sys.exit(0)
+
+          root = tree.getroot()
+          ns = {'t': 'http://microsoft.com/schemas/VisualStudio/TeamTest/2010'}
+
+          counters = root.find('.//t:Counters', ns)
+          total = counters.attrib.get('total', '?') if counters is not None else '?'
+          passed = counters.attrib.get('passed', '?') if counters is not None else '?'
+          failed = counters.attrib.get('failed', '?') if counters is not None else '?'
+          not_exec = counters.attrib.get('notExecuted', '?') if counters is not None else '?'
+
+          print(f"[{label}] SUMMARY: wall={elapsed_ms/1000:.2f}s exit={exit_code} total={total} passed={passed} failed={failed} skipped={not_exec}")
+
+          def parse_ts(s):
+              # Handle fractional seconds with up to 7 digits + timezone
+              if not s:
+                  return None
+              s = s.replace('Z', '+00:00')
+              if '.' in s:
+                  head, rest = s.split('.', 1)
+                  tz_idx = max(rest.find('+'), rest.find('-'))
+                  if tz_idx != -1:
+                      frac, tz = rest[:tz_idx], rest[tz_idx:]
+                  else:
+                      frac, tz = rest, ''
+                  frac = (frac + '000000')[:6]
+                  s = f"{head}.{frac}{tz}"
+              return datetime.fromisoformat(s)
+
+          def parse_dur(s):
+              if not s:
+                  return 0.0
+              parts = s.split(':')
+              return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+
+          test_defs = {}
+          for ut in root.findall('.//t:UnitTest', ns):
+              tid = ut.attrib.get('id')
+              tm = ut.find('t:TestMethod', ns)
+              cls = tm.attrib.get('className', '').split(',')[0].split('.')[-1] if tm is not None else 'Unknown'
+              test_defs[tid] = cls
+
+          by_class = defaultdict(lambda: {'count': 0, 'passed': 0, 'failed': 0, 'sum_dur': 0.0, 'starts': [], 'ends': []})
+          failures = []
+
+          for r in root.findall('.//t:UnitTestResult', ns):
+              tid = r.attrib.get('testId')
+              cls = test_defs.get(tid, 'Unknown')
+              outcome = r.attrib.get('outcome', '')
+              dur = parse_dur(r.attrib.get('duration', ''))
+              st = parse_ts(r.attrib.get('startTime', ''))
+              en = parse_ts(r.attrib.get('endTime', ''))
+              c = by_class[cls]
+              c['count'] += 1
+              if outcome == 'Passed':
+                  c['passed'] += 1
+              elif outcome == 'Failed':
+                  c['failed'] += 1
+                  msg_el = r.find('.//t:Message', ns)
+                  msg = (msg_el.text or '').strip().replace('\n', ' ')[:240] if msg_el is not None else ''
+                  failures.append((cls, r.attrib.get('testName', ''), msg))
+              c['sum_dur'] += dur
+              if st:
+                  c['starts'].append(st)
+              if en:
+                  c['ends'].append(en)
+
+          print(f"[{label}] Per-class timing:")
+          for cls, c in sorted(by_class.items()):
+              span = (max(c['ends']) - min(c['starts'])).total_seconds() if c['starts'] and c['ends'] else 0.0
+              eff = c['sum_dur'] / span if span > 0 else 0.0
+              print(f"  {cls}: total={c['count']} pass={c['passed']} fail={c['failed']} span={span:.2f}s sum_dur={c['sum_dur']:.2f}s eff_parallelism={eff:.2f}x")
+
+          if failures:
+              print(f"[{label}] FAILURES ({len(failures)}):")
+              for cls, name, msg in failures[:20]:
+                  print(f"  FAIL {cls}.{name}: {msg}")
+          PY
+
+          echo "--- Tail of stdout ($label) ---"
+          tail -n 30 "$results_dir/stdout.log" || true
+          echo "exit_code=$exit_code" > "$results_dir/meta.env"
+          echo "elapsed_ms=$elapsed_ms" >> "$results_dir/meta.env"
+          SCRIPT
+          chmod +x "$RUNNER_TEMP/run_bench.sh"
+
+      - name: "Baseline: ClassLevel + Cold Test NuGet Cache (25-feed NuGet.config)"
+        if: steps.restore-test-pkgs.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/run_bench.sh" \
+            "baseline-cold" \
+            "${{ steps.build-tests-classlevel.outputs.target_path }}" \
+            "stock" \
+            "cold"
+          source "$RUNNER_TEMP/bench-results/baseline-cold/meta.env"
+          if [ "$exit_code" -ne 0 ]; then
+            echo "::error::Baseline tests failed with exit code $exit_code"
+            exit "$exit_code"
+          fi
+
+      - name: Save frozen test NuGet cache
+        if: steps.restore-test-pkgs.outputs.cache-hit != 'true' && success()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: artifacts/.nuget/packages
+          key: exp5-testnuget-testpkgs-v1-${{ hashFiles('global.json', 'eng/Version.Details.props', 'NuGet.config') }}
+
+      - name: "Win A1: ClassLevel + Warm Test NuGet Cache (stock 25-feed NuGet.config)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/run_bench.sh" \
+            "win-a1-warm-stock" \
+            "${{ steps.build-tests-classlevel.outputs.target_path }}" \
+            "stock" \
+            "warm"
+
+      - name: "Win A2: ClassLevel + Frozen Test NuGet Cache (offline local-only NuGet.config)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/run_bench.sh" \
+            "win-a2-frozen-offline" \
+            "${{ steps.build-tests-classlevel.outputs.target_path }}" \
+            "offline" \
+            "warm"
+
+      - name: Rebuild Microsoft.NET.Build.Tests with MSTestParallelizeScope=MethodLevel
+        id: build-tests-methodlevel
+        shell: bash
+        run: |
+          set -euo pipefail
+          start_ms=$(date +%s%3N)
+          ./.dotnet/dotnet build "$TEST_PROJECT" \
+            -c Debug --nologo --no-restore --no-incremental \
+            -p:MSTestParallelizeScope=MethodLevel \
+            -p:TreatWarningsAsErrors=false \
+            2>&1 | tee "$RUNNER_TEMP/methodlevel-build.log"
+          end_ms=$(date +%s%3N)
+          echo "Test project rebuild (MethodLevel) elapsed: $(( (end_ms - start_ms) / 1000 )).$(printf '%03d' $(( (end_ms - start_ms) % 1000 )))s"
+
+          echo "MSTEST parallel-safety analyzer warning count:"
+          grep -c "MSTEST007" "$RUNNER_TEMP/methodlevel-build.log" || true
+          grep "MSTEST007" "$RUNNER_TEMP/methodlevel-build.log" | head -n 20 || true
+
+          echo "Generated Parallelize attribute (MethodLevel):"
+          grep -rn "Parallelize" artifacts/obj/ | grep -i "Microsoft.NET.Build.Tests" || true
+
+      - name: "Win B1: MethodLevel + Frozen Test NuGet Cache (offline local-only NuGet.config)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/run_bench.sh" \
+            "win-b1-methodlevel-offline" \
+            "${{ steps.build-tests-classlevel.outputs.target_path }}" \
+            "offline" \
+            "warm"
+
+      - name: "Win B2: MethodLevel + Warm Test NuGet Cache (stock 25-feed NuGet.config)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/run_bench.sh" \
+            "win-b2-methodlevel-stock" \
+            "${{ steps.build-tests-classlevel.outputs.target_path }}" \
+            "stock" \
+            "warm"
+
+      - name: Print final comparison summary
+        if: always()
+        shell: bash
+        run: |
+          echo "=== Experiment 5 Benchmark Summary ==="
+          echo "Cache hit at job start: ${{ steps.restore-test-pkgs.outputs.cache-hit }}"
+          for f in "$RUNNER_TEMP"/bench-results/*/meta.env; do
+            [ -f "$f" ] || continue
+            name=$(basename "$(dirname "$f")")
+            source "$f"
+            echo "  $name: wall=$((elapsed_ms / 1000)).$(printf '%03d' $((elapsed_ms % 1000)))s exit_code=$exit_code"
+          done
+          if [ -d "artifacts/.nuget/packages" ]; then
+            echo "Final artifacts/.nuget/packages size: $(du -sh artifacts/.nuget/packages | cut -f1) ($(du -sb artifacts/.nuget/packages | cut -f1) bytes)"
+          fi
