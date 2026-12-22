@@ -1,0 +1,820 @@
+name: "Exp v2: macOS arm64 PR Validation (ORAS + Mtime)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Execution topology: in-place (1 job) or fan-out (build + parallel test shards via tiny ORAS delta)'
+        required: false
+        default: 'in-place'
+        type: choice
+        options:
+          - in-place
+          - fan-out
+  push:
+    branches:
+      - 'exp/gha-v2-macos-oras'
+
+env:
+  DOTNET_CLI_TELEMETRY_SESSIONID: gha-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+  DOTNET_INSTALL_TEST_RUNTIMES: 'false'
+  DOTNET_NOLOGO: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+  DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: '0'
+  DOTNET_SYSTEM_NET_SECURITY_NOREVOCATIONCHECKBYDEFAULT: 'true'
+  ORAS_REPO: ghcr.io/lbussell/dotnet-sdk-v2-macos
+  ORAS_BASE_TAG: base
+  ORAS_VERSION: '1.5.0'
+  V2_SOURCE_REVISION_ID: '0000000000000000000000000000000000000000'
+
+jobs:
+  # =========================================================================
+  # Topology A: 1-Job In-Place (ORAS pull -> mtime incremental -> tests)
+  # =========================================================================
+  pr-in-place:
+    name: PR Validation macOS (1-Job In-Place)
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.mode != 'fan-out') ||
+      (github.event_name == 'push' && !contains(github.event.head_commit.message, '[bake]') && !contains(github.event.head_commit.message, '[fan-out]'))
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    env:
+      NUGET_PACKAGES: ${{ github.workspace }}/.v2-deps/packages/
+      DOTNET_ROOT: ${{ github.workspace }}/.v2-deps/dotnet
+      DOTNET_INSTALL_DIR: ${{ github.workspace }}/.v2-deps/dotnet
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+          persist-credentials: false
+
+      - name: Setup ORAS, verify tools, and log runner specs
+        shell: bash
+        run: |
+          set -euo pipefail
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "JOB_START_MS=$T0" >> "$GITHUB_ENV"
+          echo "Runner: $(sw_vers -productName) $(sw_vers -productVersion) ($(uname -m)), ncpu=$(sysctl -n hw.ncpu), mem=$(python3 -c "import subprocess; print(f'{int(subprocess.check_output([\"sysctl\", \"-n\", \"hw.memsize\"]).strip())/(1024**3):.1f}GiB')")"
+          df -h "$GITHUB_WORKSPACE"
+
+          if ! command -v oras >/dev/null 2>&1; then
+            ORAS_ARCH="darwin_arm64"
+            if [[ "$(uname -m)" == "x86_64" ]]; then ORAS_ARCH="darwin_amd64"; fi
+            mkdir -p "$RUNNER_TEMP/bin"
+            curl -sSL --retry 3 \
+              "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_${ORAS_ARCH}.tar.gz" \
+              | tar -xz -C "$RUNNER_TEMP/bin" oras
+            chmod +x "$RUNNER_TEMP/bin/oras"
+            export PATH="$RUNNER_TEMP/bin:$PATH"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
+          if ! command -v zstd >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install zstd
+          fi
+          echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "ORAS setup + login elapsed: $((T1 - T0)) ms"
+
+      - name: ORAS parallel stream-pull (RO APFS deps DMG + native PAX build tar)
+        shell: bash
+        run: |
+          set -euo pipefail
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+
+          MANIFEST=$(oras manifest fetch "${ORAS_REPO}:${ORAS_BASE_TAG}")
+          read -r DEPS_DIGEST DEPS_SIZE BUILD_DIGEST BUILD_SIZE <<< "$(echo "$MANIFEST" | python3 -c '
+          import json, sys
+          m = json.load(sys.stdin)
+          by_title = {}
+          for l in m.get("layers", []):
+              title = l.get("annotations", {}).get("org.opencontainers.image.title", "")
+              by_title[title] = (l["digest"], l["size"])
+          d_dig, d_sz = by_title["macos-deps.dmg.zst"]
+          b_dig, b_sz = by_title["macos-build.tar.zst"]
+          print(d_dig, d_sz, b_dig, b_sz)
+          ')"
+
+          echo "Pulling macos-deps.dmg.zst ($DEPS_SIZE bytes, $DEPS_DIGEST)"
+          echo "Pulling macos-build.tar.zst ($BUILD_SIZE bytes, $BUILD_DIGEST)"
+          rm -rf "$GITHUB_WORKSPACE/.v2-deps" "$GITHUB_WORKSPACE/.dotnet" "$GITHUB_WORKSPACE/artifacts"
+          mkdir -p "$GITHUB_WORKSPACE/.v2-deps" "$GITHUB_WORKSPACE/artifacts"
+
+          (
+            set -o pipefail
+            oras blob fetch --output - "${ORAS_REPO}@${DEPS_DIGEST}" \
+              | zstd -dc > "$RUNNER_TEMP/macos-deps.dmg"
+          ) &
+          PID_DEPS=$!
+
+          (
+            set -o pipefail
+            oras blob fetch --output - "${ORAS_REPO}@${BUILD_DIGEST}" \
+              | zstd -dc --long=30 \
+              | tar -xpf -
+          ) &
+          PID_BUILD=$!
+
+          RC=0
+          wait "$PID_DEPS" || RC=$?
+          wait "$PID_BUILD" || RC=$?
+          if [[ "$RC" -ne 0 ]]; then
+            echo "::error::Parallel ORAS stream-pull failed (exit $RC)"
+            exit "$RC"
+          fi
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+
+          hdiutil attach -readonly -nobrowse -noverify -mountpoint "$GITHUB_WORKSPACE/.v2-deps" "$RUNNER_TEMP/macos-deps.dmg"
+          ln -s .v2-deps/dotnet "$GITHUB_WORKSPACE/.dotnet"
+          T2=$(python3 -c 'import time; print(int(time.time()*1000))')
+
+          TOTAL_BYTES=$((DEPS_SIZE + BUILD_SIZE))
+          python3 - "$TOTAL_BYTES" "$((T1 - T0))" "$((T2 - T1))" <<'PY'
+          import sys
+          mib = int(sys.argv[1]) / (1024 * 1024)
+          dl_s = max(0.001, int(sys.argv[2]) / 1000.0)
+          mnt_s = int(sys.argv[3]) / 1000.0
+          tot_s = dl_s + mnt_s
+          print(f"[oras-pull+hybrid] Stream(deps.dmg + build.tar): {dl_s:.2f}s ({mib / dl_s:.1f} MiB/s for {mib:.2f} MiB), hdiutil attach: {mnt_s:.2f}s, Total: {tot_s:.2f}s")
+          PY
+
+      - name: Verify nanosecond mtimes and restore untouched source mtimes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import time
+
+          t0 = time.perf_counter()
+          with open("artifacts/.v2-base-state.json", "r", encoding="utf-8") as f:
+              state = json.load(f)
+
+          base_sha = state["base_sha"]
+          base_epoch = int(state["base_epoch"])
+
+          for sample_key in ("sample_output_file", "sample_redist_dll", "sample_package_file"):
+              info = state.get(sample_key)
+              if info and os.path.exists(info["path"]):
+                  actual_ns = os.stat(info["path"]).st_mtime_ns
+                  saved_ns = int(info["mtime_ns"])
+                  print(f"[mtime-check] {sample_key}: {info['path']}")
+                  print(f"  saved_ns   = {saved_ns} (subsec={saved_ns % 1_000_000_000})")
+                  print(f"  restored_ns= {actual_ns} (subsec={actual_ns % 1_000_000_000}) exact_match={actual_ns == saved_ns}")
+
+          # Ensure base_sha commit is available locally for git diff.
+          rc = subprocess.run(["git", "cat-file", "-e", f"{base_sha}^{{commit}}"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+          if rc != 0:
+              print(f"[mtime] Fetching base_sha {base_sha} ...")
+              subprocess.check_call(["git", "fetch", "--no-tags", "--depth=50", "origin", base_sha])
+
+          def git_bytes(*args):
+              return subprocess.check_output(["git", *args])
+
+          diff_raw = git_bytes("diff", "--name-only", "-z", "--diff-filter=ACMRT", f"{base_sha}..HEAD")
+          changed = {p.decode("utf-8", errors="surrogateescape") for p in diff_raw.split(b"\0") if p}
+
+          del_raw = git_bytes("diff", "--name-only", "-z", "--diff-filter=D", f"{base_sha}..HEAD")
+          deleted = [p.decode("utf-8", errors="surrogateescape") for p in del_raw.split(b"\0") if p]
+
+          tracked_raw = git_bytes("ls-files", "-z")
+          tracked = [p.decode("utf-8", errors="surrogateescape") for p in tracked_raw.split(b"\0") if p]
+
+          now_ts = time.time()
+          reset_count = 0
+          kept_changed = []
+          for rel in tracked:
+              if not os.path.exists(rel) or os.path.islink(rel):
+                  continue
+              if rel in changed:
+                  os.utime(rel, (now_ts, now_ts))
+                  kept_changed.append(rel)
+              else:
+                  os.utime(rel, (base_epoch, base_epoch))
+                  reset_count += 1
+
+          head_sha = git_bytes("rev-parse", "HEAD").decode().strip()
+          dt_ms = (time.perf_counter() - t0) * 1000
+          print(f"[mtime] base_sha={base_sha[:10]} -> HEAD={head_sha[:10]}")
+          print(f"[mtime] Reset {reset_count} untouched files to base_epoch={base_epoch}; kept {len(kept_changed)} changed files at now ({len(deleted)} deleted) in {dt_ms:.1f} ms")
+          for c in sorted(kept_changed):
+              print(f"  changed: {c}")
+          PY
+
+      - name: Incremental MSBuild (--no-restore /graph, analyzers ON) + delta size analysis
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="${PWD}/.dotnet:${PATH}"
+          export DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR="${PWD}/.dotnet"
+
+          # Capture nanosecond watermark before build to measure exact PR delta footprint.
+          sleep 0.05
+          BUILD_START_NS=$(python3 -c 'import time; print(time.time_ns())')
+          sleep 0.05
+
+          BUILD_PROPS=(
+            --no-restore
+            -c Debug
+            /graph
+            /m
+            /nologo
+            /tl:off
+            /v:minimal
+            "/clp:Summary;PerformanceSummary"
+            /warnaserror
+            "/warnnotaserror:NU1901;NU1902;NU1903;NU1904"
+            '/p:AdditionalWarningsNotAsErrors=NU1901%3BNU1902%3BNU1903%3BNU1904'
+            /p:SkipUsingCrossgen=true
+            /p:SkipBuildingInstallers=true
+            /p:SkipBuildingArchives=true
+            /p:_ShouldPublishDotnetAot=false
+            /p:EnableSourceControlManagerQueries=false
+            /p:EnableSourceLink=false
+            /p:EnableXlfLocalization=false
+            "/p:SourceRevisionId=${V2_SOURCE_REVISION_ID}"
+            /p:ContinuousIntegrationBuild=false
+            /p:TreatWarningsAsErrors=true
+            "/p:RepoRoot=${PWD}/"
+          )
+
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "=== Incremental build: src/Layout/redist/redist.csproj ==="
+          ./.dotnet/dotnet build src/Layout/redist/redist.csproj \
+            "${BUILD_PROPS[@]}" \
+            "/flp1:logfile=/tmp/v2-pr-redist.log;verbosity=minimal;PerformanceSummary"
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "Incremental redist.csproj elapsed: $(( (T1 - T0) / 1000 )).$(printf '%03d' $(( (T1 - T0) % 1000 )))s"
+
+          echo "=== Incremental build: test/Microsoft.DotNet.Cli.Utils.Tests ==="
+          ./.dotnet/dotnet build test/Microsoft.DotNet.Cli.Utils.Tests/Microsoft.DotNet.Cli.Utils.Tests.csproj \
+            "${BUILD_PROPS[@]}" \
+            "/flp1:logfile=/tmp/v2-pr-cliutils-tests.log;verbosity=minimal;PerformanceSummary"
+          T2=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "Incremental Microsoft.DotNet.Cli.Utils.Tests elapsed: $(( (T2 - T1) / 1000 )).$(printf '%03d' $(( (T2 - T1) % 1000 )))s"
+
+          echo "=== Incremental build: test/dotnet.Tests ==="
+          ./.dotnet/dotnet build test/dotnet.Tests/dotnet.Tests.csproj \
+            "${BUILD_PROPS[@]}" \
+            "/flp1:logfile=/tmp/v2-pr-dotnet-tests.log;verbosity=minimal;PerformanceSummary"
+          T3=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "Incremental dotnet.Tests elapsed: $(( (T3 - T2) / 1000 )).$(printf '%03d' $(( (T3 - T2) % 1000 )))s"
+          echo "TOTAL incremental MSBuild elapsed: $(( (T3 - T0) / 1000 )).$(printf '%03d' $(( (T3 - T0) % 1000 )))s"
+
+          ./.dotnet/dotnet build-server shutdown || true
+
+          echo "=== Key Task/Target Performance Summary (redist) ==="
+          grep -E "ChmodPublishDir|LayoutBundledTools|_GenerateRoslynAppHosts|_GenerateMSBuildAppHost|_LayoutBundledComponentsIncrementally|_ExtractBundledArchivesIncrementally|OverlaySdkOnLKG|  Csc |  Exec |  Copy " /tmp/v2-pr-redist.log | tail -n 30 || true
+
+          echo "=== Exact PR delta footprint (modified files under artifacts/bin + testing) ==="
+          python3 - "$BUILD_START_NS" <<'PY'
+          import os, subprocess, sys
+          mark = int(sys.argv[1])
+          changed = []
+          total_bytes = 0
+          for root_dir in ("artifacts/bin", "artifacts/tmp/Debug/testing"):
+              if not os.path.isdir(root_dir):
+                  continue
+              for r, _, fs in os.walk(root_dir):
+                  for fn in fs:
+                      p = os.path.join(r, fn)
+                      if os.path.islink(p):
+                          continue
+                      st = os.stat(p)
+                      if st.st_mtime_ns >= mark:
+                          changed.append(p)
+                          total_bytes += st.st_size
+          changed.sort()
+          with open("/tmp/v2-delta-files.txt", "w", encoding="utf-8") as f:
+              for p in changed:
+                  f.write(p + "\n")
+          print(f"Modified artifact files: {len(changed)} files, {total_bytes / (1024*1024):.2f} MiB uncompressed")
+          for p in changed[:20]:
+              print(f"  {p}")
+          if len(changed) > 20:
+              print(f"  ... ({len(changed) - 20} more)")
+          PY
+          if [[ -s /tmp/v2-delta-files.txt ]]; then
+            COPYFILE_DISABLE=1 tar --format pax -T /tmp/v2-delta-files.txt -cf - \
+              | zstd -T0 -3 -o /tmp/v2-delta-measure.tar.zst
+            DELTA_ZST=$(stat -f%z /tmp/v2-delta-measure.tar.zst)
+            echo "Hypothetical fan-out PR delta .tar.zst size: $(python3 -c "print(f'{${DELTA_ZST}/(1024*1024):.2f} MiB')")"
+            rm -f /tmp/v2-delta-measure.tar.zst
+          fi
+
+      - name: Run real PR tests + isolated SDK smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR
+
+          BUILT_DOTNET_DIR="${PWD}/artifacts/bin/redist/Debug/dotnet"
+          BUILT_DOTNET="${BUILT_DOTNET_DIR}/dotnet"
+          test -x "$BUILT_DOTNET"
+
+          # Prepare isolated test execution root (matches repo SdkTestContext expectations).
+          mkdir -p artifacts/tmp/Debug/testing
+          cp test/Common/Empty.props artifacts/tmp/Debug/testing/Directory.Build.props
+          cp test/Common/Empty.targets artifacts/tmp/Debug/testing/Directory.Build.targets
+          cp test/Common/.editorconfig artifacts/tmp/Debug/testing/.editorconfig
+          cp NuGet.config artifacts/tmp/Debug/testing/NuGet.config
+
+          # Inspect test runtimeconfig.dev.json to verify fan-out test shards' .packages independence.
+          CLI_UTILS_DLL=$(find artifacts/bin/Microsoft.DotNet.Cli.Utils.Tests/Debug -maxdepth 2 -name "Microsoft.DotNet.Cli.Utils.Tests.dll" | head -n 1)
+          DOTNET_TESTS_DLL="artifacts/bin/redist/Debug/dotnet.Tests.dll"
+          echo "CLI_UTILS_DLL=$CLI_UTILS_DLL"
+          echo "DOTNET_TESTS_DLL=$DOTNET_TESTS_DLL"
+          test -f "$CLI_UTILS_DLL"
+          test -f "$DOTNET_TESTS_DLL"
+
+          RESULTS_DIR="$RUNNER_TEMP/test-results"
+          mkdir -p "$RESULTS_DIR"
+
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "=== Running ALL Microsoft.DotNet.Cli.Utils.Tests (includes POSIX/macOS ProcessLifecycleTests) ==="
+          DOTNET_ROOT="$BUILT_DOTNET_DIR" \
+          DOTNET_MULTILEVEL_LOOKUP=0 \
+          DOTNET_CLI_HOME="$RUNNER_TEMP/cli-home-cliutils" \
+          "$BUILT_DOTNET" exec "$CLI_UTILS_DLL" \
+            --report-trx \
+            --report-trx-filename "cli-utils.trx" \
+            --results-directory "$RESULTS_DIR"
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "Microsoft.DotNet.Cli.Utils.Tests elapsed: $(( (T1 - T0) / 1000 )).$(printf '%03d' $(( (T1 - T0) % 1000 )))s"
+
+          echo "=== Running dotnet.Tests (filtered: GivenWorkloadManifestUpdater + HelpCommand) ==="
+          DOTNET_ROOT="$BUILT_DOTNET_DIR" \
+          DOTNET_MULTILEVEL_LOOKUP=0 \
+          DOTNET_CLI_HOME="$RUNNER_TEMP/cli-home-dotnettests" \
+          "$BUILT_DOTNET" exec "$DOTNET_TESTS_DLL" \
+            --filter "FullyQualifiedName~GivenWorkloadManifestUpdater|FullyQualifiedName~GivenThatWeWantToShowHelp" \
+            --report-trx \
+            --report-trx-filename "dotnet-tests.trx" \
+            --results-directory "$RESULTS_DIR"
+          T2=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "dotnet.Tests filtered elapsed: $(( (T2 - T1) / 1000 )).$(printf '%03d' $(( (T2 - T1) % 1000 )))s"
+
+          # Parse TRX summaries and verify key macOS/PR tests actually ran and passed.
+          python3 - "$RESULTS_DIR" <<'PY'
+          import os, sys, xml.etree.ElementTree as ET
+          ns = {'t': 'http://microsoft.com/schemas/VisualStudio/TeamTest/2010'}
+          for fname in sorted(os.listdir(sys.argv[1])):
+              if not fname.endswith(".trx"):
+                  continue
+              root = ET.parse(os.path.join(sys.argv[1], fname)).getroot()
+              c = root.find('.//t:Counters', ns)
+              print(f"[TRX] {fname}: total={c.attrib.get('total')} passed={c.attrib.get('passed')} failed={c.attrib.get('failed')} skipped={c.attrib.get('notExecuted')}")
+              names = [r.attrib.get('testName', '') for r in root.findall('.//t:UnitTestResult', ns) if r.attrib.get('outcome') == 'Passed']
+              for target in (
+                  "LifecycleSigTermIsForwardedToCommandChildBeforeTermination",
+                  "SigTermIsForwardedToReapedChild",
+                  "MtpLifecycleForwardsSigTermToTestApplication",
+                  "GivenAdvertisingManifestUpdateItBacksOffWhenVersionChecksFail",
+              ):
+                  if any(target in n for n in names):
+                      print(f"  VERIFIED PASSED: {target}")
+          PY
+
+          echo "=== Smoke test outside repo root (bypassing global.json): dotnet new console && dotnet run ==="
+          SMOKE_DIR="/tmp/v2-macos-smoke"
+          rm -rf "$SMOKE_DIR" /tmp/v2-macos-smoke-home /tmp/v2-macos-smoke-pkgs
+          mkdir -p "$SMOKE_DIR" /tmp/v2-macos-smoke-home /tmp/v2-macos-smoke-pkgs
+          (
+            cd "$SMOKE_DIR"
+            export DOTNET_ROOT="$BUILT_DOTNET_DIR"
+            export DOTNET_MULTILEVEL_LOOKUP=0
+            export DOTNET_CLI_HOME="/tmp/v2-macos-smoke-home"
+            export NUGET_PACKAGES="/tmp/v2-macos-smoke-pkgs"
+            export DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0
+            "$BUILT_DOTNET" --version
+            "$BUILT_DOTNET" --info | head -n 15
+            "$BUILT_DOTNET" new console -n SmokeApp -o "$SMOKE_DIR/SmokeApp" --no-restore
+            RUN_OUT=$("$BUILT_DOTNET" run --project "$SMOKE_DIR/SmokeApp/SmokeApp.csproj")
+            echo "SmokeApp output: $RUN_OUT"
+            echo "$RUN_OUT" | grep -F "Hello, World!"
+          )
+          T3=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "Smoke test elapsed: $(( (T3 - T2) / 1000 )).$(printf '%03d' $(( (T3 - T2) % 1000 )))s"
+          echo "TOTAL job steps elapsed (after checkout): $(( (T3 - JOB_START_MS) / 1000 )).$(printf '%03d' $(( (T3 - JOB_START_MS) % 1000 )))s"
+
+      - name: Cleanup APFS mounts
+        if: always()
+        shell: bash
+        run: |
+          hdiutil detach -force "$GITHUB_WORKSPACE/artifacts" 2>/dev/null || true
+          hdiutil detach -force "$GITHUB_WORKSPACE/.v2-deps" 2>/dev/null || true
+
+  # =========================================================================
+  # Topology B: 2-Stage Tiny Delta Fan-Out (Build + Push Delta -> Parallel Test Shards)
+  # =========================================================================
+  pr-fanout-build:
+    name: PR Fan-Out Build + Tiny Delta Push (macOS)
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.mode == 'fan-out') ||
+      (github.event_name == 'push' && contains(github.event.head_commit.message, '[fan-out]'))
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      NUGET_PACKAGES: ${{ github.workspace }}/.v2-deps/packages/
+      DOTNET_ROOT: ${{ github.workspace }}/.v2-deps/dotnet
+      DOTNET_INSTALL_DIR: ${{ github.workspace }}/.v2-deps/dotnet
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+          persist-credentials: false
+
+      - name: Setup ORAS and log in to GHCR
+        shell: bash
+        run: |
+          set -euo pipefail
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "JOB_START_MS=$T0" >> "$GITHUB_ENV"
+          echo "Runner: $(sw_vers -productName) $(sw_vers -productVersion) ($(uname -m)), ncpu=$(sysctl -n hw.ncpu)"
+          if ! command -v oras >/dev/null 2>&1; then
+            ORAS_ARCH="darwin_arm64"
+            if [[ "$(uname -m)" == "x86_64" ]]; then ORAS_ARCH="darwin_amd64"; fi
+            mkdir -p "$RUNNER_TEMP/bin"
+            curl -sSL --retry 3 \
+              "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_${ORAS_ARCH}.tar.gz" \
+              | tar -xz -C "$RUNNER_TEMP/bin" oras
+            chmod +x "$RUNNER_TEMP/bin/oras"
+            export PATH="$RUNNER_TEMP/bin:$PATH"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
+          if ! command -v zstd >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install zstd
+          fi
+          echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: ORAS parallel stream-pull (RO APFS deps DMG + native PAX build tar)
+        shell: bash
+        run: |
+          set -euo pipefail
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+
+          MANIFEST=$(oras manifest fetch "${ORAS_REPO}:${ORAS_BASE_TAG}")
+          read -r DEPS_DIGEST DEPS_SIZE BUILD_DIGEST BUILD_SIZE <<< "$(echo "$MANIFEST" | python3 -c '
+          import json, sys
+          m = json.load(sys.stdin)
+          by_title = {l.get("annotations", {}).get("org.opencontainers.image.title", ""): (l["digest"], l["size"]) for l in m.get("layers", [])}
+          print(*by_title["macos-deps.dmg.zst"], *by_title["macos-build.tar.zst"])
+          ')"
+
+          rm -rf "$GITHUB_WORKSPACE/.v2-deps" "$GITHUB_WORKSPACE/.dotnet" "$GITHUB_WORKSPACE/artifacts"
+          mkdir -p "$GITHUB_WORKSPACE/.v2-deps" "$GITHUB_WORKSPACE/artifacts"
+
+          ( set -o pipefail; oras blob fetch --output - "${ORAS_REPO}@${DEPS_DIGEST}" | zstd -dc > "$RUNNER_TEMP/macos-deps.dmg" ) &
+          PID_DEPS=$!
+          ( set -o pipefail; oras blob fetch --output - "${ORAS_REPO}@${BUILD_DIGEST}" | zstd -dc --long=30 | tar -xpf - ) &
+          PID_BUILD=$!
+
+          RC=0
+          wait "$PID_DEPS" || RC=$?
+          wait "$PID_BUILD" || RC=$?
+          [[ "$RC" -eq 0 ]]
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+
+          hdiutil attach -readonly -nobrowse -noverify -mountpoint "$GITHUB_WORKSPACE/.v2-deps" "$RUNNER_TEMP/macos-deps.dmg"
+          ln -s .v2-deps/dotnet "$GITHUB_WORKSPACE/.dotnet"
+          T2=$(python3 -c 'import time; print(int(time.time()*1000))')
+
+          TOTAL_BYTES=$((DEPS_SIZE + BUILD_SIZE))
+          python3 - "$TOTAL_BYTES" "$((T1 - T0))" "$((T2 - T1))" <<'PY'
+          import sys
+          mib = int(sys.argv[1]) / (1024 * 1024)
+          dl_s = max(0.001, int(sys.argv[2]) / 1000.0)
+          mnt_s = int(sys.argv[3]) / 1000.0
+          print(f"[fanout-build oras-pull+hybrid] Stream: {dl_s:.2f}s ({mib / dl_s:.1f} MiB/s for {mib:.2f} MiB), hdiutil attach: {mnt_s:.2f}s, Total: {dl_s + mnt_s:.2f}s")
+          PY
+
+      - name: Restore untouched source mtimes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess, time
+          t0 = time.perf_counter()
+          with open("artifacts/.v2-base-state.json", "r", encoding="utf-8") as f:
+              state = json.load(f)
+          base_sha = state["base_sha"]
+          base_epoch = int(state["base_epoch"])
+          if subprocess.run(["git", "cat-file", "-e", f"{base_sha}^{{commit}}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+              subprocess.check_call(["git", "fetch", "--no-tags", "--depth=50", "origin", base_sha])
+          diff_raw = subprocess.check_output(["git", "diff", "--name-only", "-z", "--diff-filter=ACMRT", f"{base_sha}..HEAD"])
+          changed = {p.decode("utf-8", errors="surrogateescape") for p in diff_raw.split(b"\0") if p}
+          tracked = [p.decode("utf-8", errors="surrogateescape") for p in subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0") if p]
+          now_ts = time.time()
+          reset = 0
+          for rel in tracked:
+              if not os.path.exists(rel) or os.path.islink(rel):
+                  continue
+              if rel in changed:
+                  os.utime(rel, (now_ts, now_ts))
+              else:
+                  os.utime(rel, (base_epoch, base_epoch))
+                  reset += 1
+          print(f"[mtime] Reset {reset} untouched files; kept {len(changed)} changed ({sorted(changed)}) in {(time.perf_counter()-t0)*1000:.1f} ms")
+          PY
+
+      - name: Incremental MSBuild + package & push tiny PR delta via ORAS
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="${PWD}/.dotnet:${PATH}"
+          export DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR="${PWD}/.dotnet"
+
+          sleep 0.05
+          BUILD_START_NS=$(python3 -c 'import time; print(time.time_ns())')
+          sleep 0.05
+
+          BUILD_PROPS=(
+            --no-restore
+            -c Debug
+            /graph
+            /m
+            /nologo
+            /tl:off
+            /v:minimal
+            "/clp:Summary;PerformanceSummary"
+            /warnaserror
+            "/warnnotaserror:NU1901;NU1902;NU1903;NU1904"
+            '/p:AdditionalWarningsNotAsErrors=NU1901%3BNU1902%3BNU1903%3BNU1904'
+            /p:SkipUsingCrossgen=true
+            /p:SkipBuildingInstallers=true
+            /p:SkipBuildingArchives=true
+            /p:_ShouldPublishDotnetAot=false
+            /p:EnableSourceControlManagerQueries=false
+            /p:EnableSourceLink=false
+            /p:EnableXlfLocalization=false
+            "/p:SourceRevisionId=${V2_SOURCE_REVISION_ID}"
+            /p:ContinuousIntegrationBuild=false
+            /p:TreatWarningsAsErrors=true
+            "/p:RepoRoot=${PWD}/"
+          )
+
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          ./.dotnet/dotnet build src/Layout/redist/redist.csproj "${BUILD_PROPS[@]}" "/flp1:logfile=/tmp/v2-fanout-redist.log;verbosity=minimal;PerformanceSummary"
+          ./.dotnet/dotnet build test/Microsoft.DotNet.Cli.Utils.Tests/Microsoft.DotNet.Cli.Utils.Tests.csproj "${BUILD_PROPS[@]}"
+          ./.dotnet/dotnet build test/dotnet.Tests/dotnet.Tests.csproj "${BUILD_PROPS[@]}"
+          ./.dotnet/dotnet build-server shutdown || true
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "Incremental MSBuild (redist + 2 test projects) elapsed: $(( (T1 - T0) / 1000 )).$(printf '%03d' $(( (T1 - T0) % 1000 )))s"
+          grep -E "ChmodPublishDir|LayoutBundledTools|  Csc |  Exec |  Copy " /tmp/v2-fanout-redist.log | tail -n 15 || true
+
+          # Package ONLY files modified during this incremental build into macos-pr-delta.tar.zst.
+          python3 - "$BUILD_START_NS" <<'PY'
+          import os, sys
+          mark = int(sys.argv[1])
+          changed = set()
+          total_bytes = 0
+          for extra in ("artifacts/bin/global.json", "artifacts/tmp/Debug/testing/global.json"):
+              if os.path.isfile(extra):
+                  changed.add(extra)
+          for root_dir in ("artifacts/bin", "artifacts/tmp/Debug/testing"):
+              if not os.path.isdir(root_dir):
+                  continue
+              for r, _, fs in os.walk(root_dir):
+                  for fn in fs:
+                      p = os.path.join(r, fn)
+                      if os.path.islink(p):
+                          continue
+                      st = os.stat(p)
+                      if st.st_mtime_ns >= mark:
+                          changed.add(p)
+          ordered = sorted(changed)
+          for p in ordered:
+              total_bytes += os.path.getsize(p)
+          with open("/tmp/v2-delta-files.txt", "w", encoding="utf-8") as f:
+              for p in ordered:
+                  f.write(p + "\n")
+          print(f"[delta] {len(ordered)} files, {total_bytes / (1024*1024):.2f} MiB uncompressed")
+          PY
+
+          STAGING="$RUNNER_TEMP/delta-staging"
+          rm -rf "$STAGING"
+          mkdir -p "$STAGING"
+          COPYFILE_DISABLE=1 tar --format pax -T /tmp/v2-delta-files.txt -cf - \
+            | zstd -T0 -3 -o "$STAGING/macos-pr-delta.tar.zst"
+          DELTA_BYTES=$(stat -f%z "$STAGING/macos-pr-delta.tar.zst")
+          T2=$(python3 -c 'import time; print(int(time.time()*1000))')
+
+          DELTA_TAG="pr-${GITHUB_RUN_ID}"
+          (
+            cd "$STAGING"
+            oras push \
+              --artifact-type "application/vnd.dotnet.sdk.pr-delta.v2" \
+              --annotation "org.opencontainers.image.source=https://github.com/lbussell/dotnet-sdk" \
+              "${ORAS_REPO}:${DELTA_TAG}" \
+              macos-pr-delta.tar.zst:application/vnd.dotnet.sdk.delta+tar.zst
+          )
+          T3=$(python3 -c 'import time; print(int(time.time()*1000))')
+          python3 - "$DELTA_BYTES" "$((T2 - T1))" "$((T3 - T2))" <<'PY'
+          import sys
+          mib = int(sys.argv[1]) / (1024 * 1024)
+          pack_s = int(sys.argv[2]) / 1000.0
+          push_s = int(sys.argv[3]) / 1000.0
+          print(f"[delta] macos-pr-delta.tar.zst = {mib:.2f} MiB (pack {pack_s:.2f}s, oras push {push_s:.2f}s)")
+          PY
+          echo "TOTAL fanout-build elapsed (after checkout): $(( (T3 - JOB_START_MS) / 1000 )).$(printf '%03d' $(( (T3 - JOB_START_MS) % 1000 )))s"
+
+      - name: Cleanup APFS mounts
+        if: always()
+        shell: bash
+        run: |
+          hdiutil detach -force "$GITHUB_WORKSPACE/artifacts" 2>/dev/null || true
+          hdiutil detach -force "$GITHUB_WORKSPACE/.v2-deps" 2>/dev/null || true
+
+  pr-fanout-test:
+    name: PR Fan-Out Test (${{ matrix.shard }})
+    needs: pr-fanout-build
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.mode == 'fan-out') ||
+      (github.event_name == 'push' && contains(github.event.head_commit.message, '[fan-out]'))
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - cli-utils
+          - dotnet-tests-and-smoke
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup ORAS and log in to GHCR
+        shell: bash
+        run: |
+          set -euo pipefail
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "JOB_START_MS=$T0" >> "$GITHUB_ENV"
+          if ! command -v oras >/dev/null 2>&1; then
+            ORAS_ARCH="darwin_arm64"
+            if [[ "$(uname -m)" == "x86_64" ]]; then ORAS_ARCH="darwin_amd64"; fi
+            mkdir -p "$RUNNER_TEMP/bin"
+            curl -sSL --retry 3 \
+              "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_${ORAS_ARCH}.tar.gz" \
+              | tar -xz -C "$RUNNER_TEMP/bin" oras
+            chmod +x "$RUNNER_TEMP/bin/oras"
+            export PATH="$RUNNER_TEMP/bin:$PATH"
+            echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
+          if ! command -v zstd >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install zstd
+          fi
+          echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Stream-pull base build PAX tar + tiny PR delta (skipping .v2-deps!)
+        shell: bash
+        run: |
+          set -euo pipefail
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+
+          BASE_MANIFEST=$(oras manifest fetch "${ORAS_REPO}:${ORAS_BASE_TAG}")
+          DELTA_MANIFEST=$(oras manifest fetch "${ORAS_REPO}:pr-${GITHUB_RUN_ID}")
+
+          read -r BUILD_DIGEST BUILD_SIZE <<< "$(echo "$BASE_MANIFEST" | python3 -c '
+          import json, sys
+          m = json.load(sys.stdin)
+          for l in m.get("layers", []):
+              if l.get("annotations", {}).get("org.opencontainers.image.title") == "macos-build.tar.zst":
+                  print(l["digest"], l["size"])
+                  break
+          ')"
+          read -r DELTA_DIGEST DELTA_SIZE <<< "$(echo "$DELTA_MANIFEST" | python3 -c '
+          import json, sys
+          m = json.load(sys.stdin)
+          for l in m.get("layers", []):
+              if l.get("annotations", {}).get("org.opencontainers.image.title") == "macos-pr-delta.tar.zst":
+                  print(l["digest"], l["size"])
+                  break
+          ')"
+
+          mkdir -p artifacts
+          # Stream base build directly onto native APFS while downloading tiny delta in parallel.
+          ( set -o pipefail; oras blob fetch --output - "${ORAS_REPO}@${BUILD_DIGEST}" | zstd -dc --long=30 | tar -xpf - ) &
+          PID_BASE=$!
+          ( set -o pipefail; oras blob fetch --output "$RUNNER_TEMP/macos-pr-delta.tar.zst" "${ORAS_REPO}@${DELTA_DIGEST}" ) &
+          PID_DELTA=$!
+
+          RC=0
+          wait "$PID_BASE" || RC=$?
+          wait "$PID_DELTA" || RC=$?
+          [[ "$RC" -eq 0 ]]
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+
+          zstd -dc "$RUNNER_TEMP/macos-pr-delta.tar.zst" | tar -xpf -
+          rm -f "$RUNNER_TEMP/macos-pr-delta.tar.zst"
+          T2=$(python3 -c 'import time; print(int(time.time()*1000))')
+
+          python3 - "$BUILD_SIZE" "$DELTA_SIZE" "$((T1 - T0))" "$((T2 - T1))" <<'PY'
+          import sys
+          b_mib = int(sys.argv[1]) / (1024 * 1024)
+          d_mib = int(sys.argv[2]) / (1024 * 1024)
+          pull_s = max(0.001, int(sys.argv[3]) / 1000.0)
+          ovl_s = int(sys.argv[4]) / 1000.0
+          print(f"[fanout-test pull] base={b_mib:.2f} MiB + delta={d_mib:.2f} MiB pulled+extracted in {pull_s:.2f}s ({(b_mib+d_mib)/pull_s:.1f} MiB/s), delta overlay {ovl_s:.2f}s")
+          PY
+
+      - name: Run shard tests (${{ matrix.shard }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILT_DOTNET_DIR="${PWD}/artifacts/bin/redist/Debug/dotnet"
+          BUILT_DOTNET="${BUILT_DOTNET_DIR}/dotnet"
+          test -x "$BUILT_DOTNET"
+
+          mkdir -p artifacts/tmp/Debug/testing
+          cp test/Common/Empty.props artifacts/tmp/Debug/testing/Directory.Build.props
+          cp test/Common/Empty.targets artifacts/tmp/Debug/testing/Directory.Build.targets
+          cp test/Common/.editorconfig artifacts/tmp/Debug/testing/.editorconfig
+          cp NuGet.config artifacts/tmp/Debug/testing/NuGet.config
+
+          RESULTS_DIR="$RUNNER_TEMP/test-results"
+          mkdir -p "$RESULTS_DIR"
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+
+          if [[ "${{ matrix.shard }}" == "cli-utils" ]]; then
+            CLI_UTILS_DLL=$(find artifacts/bin/Microsoft.DotNet.Cli.Utils.Tests/Debug -maxdepth 2 -name "Microsoft.DotNet.Cli.Utils.Tests.dll" | head -n 1)
+            DOTNET_ROOT="$BUILT_DOTNET_DIR" \
+            DOTNET_MULTILEVEL_LOOKUP=0 \
+            DOTNET_CLI_HOME="$RUNNER_TEMP/cli-home-cliutils" \
+            "$BUILT_DOTNET" exec "$CLI_UTILS_DLL" \
+              --report-trx \
+              --report-trx-filename "cli-utils.trx" \
+              --results-directory "$RESULTS_DIR"
+          else
+            DOTNET_TESTS_DLL="artifacts/bin/redist/Debug/dotnet.Tests.dll"
+            DOTNET_ROOT="$BUILT_DOTNET_DIR" \
+            DOTNET_MULTILEVEL_LOOKUP=0 \
+            DOTNET_CLI_HOME="$RUNNER_TEMP/cli-home-dotnettests" \
+            "$BUILT_DOTNET" exec "$DOTNET_TESTS_DLL" \
+              --filter "FullyQualifiedName~GivenWorkloadManifestUpdater|FullyQualifiedName~GivenThatWeWantToShowHelp" \
+              --report-trx \
+              --report-trx-filename "dotnet-tests.trx" \
+              --results-directory "$RESULTS_DIR"
+
+            SMOKE_DIR="/tmp/v2-macos-smoke"
+            rm -rf "$SMOKE_DIR" /tmp/v2-macos-smoke-home /tmp/v2-macos-smoke-pkgs
+            mkdir -p "$SMOKE_DIR" /tmp/v2-macos-smoke-home /tmp/v2-macos-smoke-pkgs
+            (
+              cd "$SMOKE_DIR"
+              export DOTNET_ROOT="$BUILT_DOTNET_DIR"
+              export DOTNET_MULTILEVEL_LOOKUP=0
+              export DOTNET_CLI_HOME="/tmp/v2-macos-smoke-home"
+              export NUGET_PACKAGES="/tmp/v2-macos-smoke-pkgs"
+              export DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0
+              "$BUILT_DOTNET" --version
+              "$BUILT_DOTNET" new console -n SmokeApp -o "$SMOKE_DIR/SmokeApp" --no-restore
+              RUN_OUT=$("$BUILT_DOTNET" run --project "$SMOKE_DIR/SmokeApp/SmokeApp.csproj")
+              echo "SmokeApp output: $RUN_OUT"
+              echo "$RUN_OUT" | grep -F "Hello, World!"
+            )
+          fi
+
+          python3 - "$RESULTS_DIR" <<'PY'
+          import os, sys, xml.etree.ElementTree as ET
+          ns = {'t': 'http://microsoft.com/schemas/VisualStudio/TeamTest/2010'}
+          for fname in sorted(os.listdir(sys.argv[1])):
+              if not fname.endswith(".trx"):
+                  continue
+              root = ET.parse(os.path.join(sys.argv[1], fname)).getroot()
+              c = root.find('.//t:Counters', ns)
+              print(f"[TRX] {fname}: total={c.attrib.get('total')} passed={c.attrib.get('passed')} failed={c.attrib.get('failed')} skipped={c.attrib.get('notExecuted')}")
+              names = [r.attrib.get('testName', '') for r in root.findall('.//t:UnitTestResult', ns) if r.attrib.get('outcome') == 'Passed']
+              for target in (
+                  "SigTermIsForwardedToReapedChild",
+                  "GivenAdvertisingManifestUpdateItBacksOffWhenVersionChecksFail",
+              ):
+                  if any(target in n for n in names):
+                      print(f"  VERIFIED PASSED: {target}")
+          PY
+
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "Shard test+smoke elapsed: $(( (T1 - T0) / 1000 )).$(printf '%03d' $(( (T1 - T0) % 1000 )))s"
+          echo "TOTAL shard elapsed (after checkout): $(( (T1 - JOB_START_MS) / 1000 )).$(printf '%03d' $(( (T1 - JOB_START_MS) % 1000 )))s"
+
+      - name: Cleanup APFS mounts
+        if: always()
+        shell: bash
+        run: |
+          hdiutil detach -force "$GITHUB_WORKSPACE/artifacts" 2>/dev/null || true
