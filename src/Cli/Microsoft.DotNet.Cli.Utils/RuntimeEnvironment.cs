@@ -24,6 +24,7 @@ internal static class RuntimeEnvironment
     public static Platform OperatingSystemPlatform { get; } = GetOSPlatform();
     public static string OperatingSystemVersion { get; } = GetOSVersion();
     public static string OperatingSystem { get; } = GetOSName();
+    public static string OperatingSystemSummary => $"{OperatingSystem} {OperatingSystemVersion} ({OperatingSystemPlatform}, {RuntimeInformation.ProcessArchitecture})";
 
     private class DistroInfo
     {

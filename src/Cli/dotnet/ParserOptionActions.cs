@@ -189,6 +189,7 @@ internal class PrintInfoAction(Option<bool> option) : InvocableOptionAction(opti
         Reporter.Output.WriteLine($" OS Version:  {RuntimeEnvironment.OperatingSystemVersion}");
         Reporter.Output.WriteLine($" OS Platform: {RuntimeEnvironment.OperatingSystemPlatform}");
         Reporter.Output.WriteLine($" Process Arch: {RuntimeInformation.ProcessArchitecture}");
+        Reporter.Output.WriteLine($" OS Summary:  {RuntimeEnvironment.OperatingSystemSummary}");
 #if !CLI_AOT
         Reporter.Output.WriteLine($" RID:         {GetDisplayRid(versionFile)}");
 #else
