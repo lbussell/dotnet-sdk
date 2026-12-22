@@ -1,0 +1,197 @@
+name: "Exp 3: GHCR Pre-Baked Container"
+
+on:
+  push:
+    branches:
+      - 'exp/gha-ghcr-baked-container'
+
+env:
+  DOTNET_CLI_TELEMETRY_SESSIONID: gha-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+  GHCR_IMAGE: ghcr.io/lbussell/dotnet-sdk-ci-base:exp3
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  bake-base-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prepare canonical container paths and staging dirs
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/local/share/boost || true
+          df -h
+          sudo mkdir -p /__w/dotnet-sdk/dotnet-sdk /opt/sdk-cache/dotnet /opt/sdk-cache/packages /opt/sdk-cache/artifacts /opt/sdk-cache/base-meta
+          sudo chown -R "$(id -u):$(id -g)" /opt/sdk-cache
+          sudo mount --bind "$GITHUB_WORKSPACE" /__w/dotnet-sdk/dotnet-sdk
+          ln -s /opt/sdk-cache/dotnet /__w/dotnet-sdk/dotnet-sdk/.dotnet
+          ln -s /opt/sdk-cache/artifacts /__w/dotnet-sdk/dotnet-sdk/artifacts
+          echo "Bound $GITHUB_WORKSPACE -> /__w/dotnet-sdk/dotnet-sdk"
+
+      - name: Build lean runnable SDK (redist.csproj)
+        env:
+          DOTNET_INSTALL_TEST_RUNTIMES: "false"
+          DOTNET_GLOBAL_INSTALL_DIR: /opt/sdk-cache/dotnet
+          DOTNET_INSTALL_DIR: /opt/sdk-cache/dotnet
+          NUGET_PACKAGES: /opt/sdk-cache/packages
+          DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+          DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: "0"
+          DOTNET_SYSTEM_NET_SECURITY_NOREVOCATIONCHECKBYDEFAULT: "true"
+        run: |
+          set -euo pipefail
+          cd /__w/dotnet-sdk/dotnet-sdk
+          START_TS=$(date +%s)
+          ROOT="/__w/dotnet-sdk/dotnet-sdk"
+          RESTORE_PROJECTS="${ROOT}/src/Layout/redist/redist.csproj;${ROOT}/src/Layout/redist/tools/tool_fsc.csproj;${ROOT}/src/Containers/Microsoft.NET.Build.Containers/Microsoft.NET.Build.Containers.csproj;${ROOT}/src/BlazorWasmSdk/Tool/Microsoft.NET.Sdk.BlazorWebAssembly.Tool.csproj;${ROOT}/src/StaticWebAssetsSdk/Tool/Microsoft.NET.Sdk.StaticWebAssets.Tool.csproj;${ROOT}/src/RazorSdk/Tool/Microsoft.NET.Sdk.Razor.Tool.csproj;${ROOT}/src/WebSdk/Web/Tasks/Microsoft.NET.Sdk.Web.Tasks.csproj;${ROOT}/src/WebSdk/Publish/Tasks/Microsoft.NET.Sdk.Publish.Tasks.csproj;${ROOT}/src/WebSdk/ProjectSystem/Tasks/Microsoft.NET.Sdk.Web.ProjectSystem.Tasks.csproj;${ROOT}/src/WebSdk/Worker/Tasks/Microsoft.NET.Sdk.Worker.Tasks.csproj"
+          ./eng/common/build.sh --restore --ci --excludeCIBinarylog \
+            "/p:Projects=\"${RESTORE_PROJECTS}\"" \
+            /p:SkipUsingCrossgen=true \
+            /p:SkipBuildingInstallers=true \
+            /p:SkipBuildingArchives=true \
+            /p:_ShouldPublishDotnetAot=false
+          ./eng/common/build.sh --build --ci --excludeCIBinarylog \
+            --projects "${ROOT}/src/Layout/redist/redist.csproj" \
+            /p:SkipUsingCrossgen=true \
+            /p:SkipBuildingInstallers=true \
+            /p:SkipBuildingArchives=true \
+            /p:_ShouldPublishDotnetAot=false \
+            /tlp:summary /graph
+          END_TS=$(date +%s)
+          echo "Build completed in $((END_TS - START_TS))s"
+
+      - name: Verify built SDK and record base metadata
+        run: |
+          set -euo pipefail
+          cd /__w/dotnet-sdk/dotnet-sdk
+          SDK_DOTNET="/opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/dotnet"
+          "$SDK_DOTNET" --version
+          "$SDK_DOTNET" --info
+          git rev-parse HEAD > /opt/sdk-cache/base-meta/base-sha
+          date +%s > /opt/sdk-cache/base-meta/bake-epoch
+          SDK_VER=$(ls -1 /opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/sdk | head -n 1)
+          echo "$SDK_VER" > /opt/sdk-cache/base-meta/sdk-version
+          echo "Recorded base-sha=$(cat /opt/sdk-cache/base-meta/base-sha) bake-epoch=$(cat /opt/sdk-cache/base-meta/bake-epoch) sdk-version=$SDK_VER"
+
+      - name: Measure and trim build cache layers
+        run: |
+          set -euo pipefail
+          echo "=== Sizes BEFORE trim ==="
+          du -sh /opt/sdk-cache/dotnet /opt/sdk-cache/packages /opt/sdk-cache/artifacts
+          echo "--- artifacts/bin/redist/Debug ---"
+          du -sh /opt/sdk-cache/artifacts/bin/redist/Debug/* 2>/dev/null || true
+          echo "--- top 15 artifacts/bin ---"
+          du -sh /opt/sdk-cache/artifacts/bin/* 2>/dev/null | sort -hr | head -n 15
+          echo "--- top 15 artifacts/obj ---"
+          du -sh /opt/sdk-cache/artifacts/obj/* 2>/dev/null | sort -hr | head -n 15
+          echo "--- .nupkg total inside packages ---"
+          find /opt/sdk-cache/packages -name '*.nupkg' -printf '%s\n' | awk '{s+=$1} END {printf "%.1f MB\n", s/1024/1024}'
+
+          # Trim duplicate / temporary artifacts that are not needed for incremental PR builds
+          rm -rf \
+            /opt/sdk-cache/artifacts/bin/redist/Debug/dotnet-installer \
+            /opt/sdk-cache/artifacts/bin/redist/Debug/net* \
+            /opt/sdk-cache/artifacts/obj/redist \
+            /opt/sdk-cache/artifacts/log \
+            /opt/sdk-cache/artifacts/tmp \
+            /opt/sdk-cache/artifacts/.dotnetup \
+            /opt/sdk-cache/artifacts/.home
+
+          echo "=== Sizes AFTER trim ==="
+          du -sh /opt/sdk-cache/dotnet /opt/sdk-cache/packages /opt/sdk-cache/artifacts
+          /opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/dotnet --version
+          df -h
+
+      - name: Generate Dockerfile for 3-layer pre-baked container
+        run: |
+          set -euo pipefail
+          cat <<'EOF' > /opt/sdk-cache/Dockerfile
+          FROM ubuntu:24.04
+
+          LABEL org.opencontainers.image.source="https://github.com/lbussell/dotnet-sdk"
+          LABEL org.opencontainers.image.description="Pre-baked layered build container for dotnet/sdk PR builds (Experiment 3)"
+
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+                ca-certificates \
+                curl \
+                git \
+                libgcc-s1 \
+                libicu74 \
+                libkrb5-3 \
+                libssl3t64 \
+                libstdc++6 \
+                python3 \
+                zlib1g \
+              && rm -rf /var/lib/apt/lists/* \
+              && git config --system --add safe.directory '*'
+
+          # Layer 1: Bootstrap .NET SDK (changes rarely)
+          COPY dotnet /opt/sdk-cache/dotnet
+
+          # Layer 2: Warm NuGet package cache (changes on dependency flow)
+          COPY packages /opt/sdk-cache/packages
+
+          # Layer 3: Pre-built main SDK layout + bin + obj + toolset (changes per main commit)
+          COPY artifacts /opt/sdk-cache/artifacts
+          COPY base-meta /opt/sdk-cache/base-meta
+
+          ENV DOTNET_ROOT=/opt/sdk-cache/dotnet \
+              DOTNET_INSTALL_DIR=/opt/sdk-cache/dotnet \
+              DOTNET_GLOBAL_INSTALL_DIR=/opt/sdk-cache/dotnet \
+              NUGET_PACKAGES=/opt/sdk-cache/packages \
+              DOTNET_NOLOGO=1 \
+              DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+              DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 \
+              DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0 \
+              PATH="/opt/sdk-cache/dotnet:${PATH}"
+          EOF
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        run: |
+          set -euo pipefail
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and push layered container image to GHCR (zstd)
+        run: |
+          set -euo pipefail
+          START_TS=$(date +%s)
+          docker buildx build \
+            --file /opt/sdk-cache/Dockerfile \
+            --output "type=image,name=${GHCR_IMAGE},push=true,compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true" \
+            --provenance=false \
+            --sbom=false \
+            /opt/sdk-cache
+          END_TS=$(date +%s)
+          echo "Docker buildx build+push completed in $((END_TS - START_TS))s"
+
+      - name: Inspect pushed GHCR image manifest and layer sizes
+        run: |
+          set -euo pipefail
+          MANIFEST=$(docker buildx imagetools inspect --raw "${GHCR_IMAGE}")
+          echo "$MANIFEST" | python3 -c '
+          import json, sys
+          m = json.load(sys.stdin)
+          print(f"Manifest mediaType: {m.get(\"mediaType\")}")
+          total = 0
+          for i, layer in enumerate(m.get("layers", [])):
+              sz = layer["size"]
+              total += sz
+              print(f"  Layer {i}: {sz/1024/1024:8.2f} MB  ({sz} bytes)  {layer[\"mediaType\"]}  {layer[\"digest\"][:19]}")
+          print(f"Total compressed image size: {total/1024/1024:.2f} MB ({total/1024/1024/1024:.3f} GB)")
+          '
+
+      - name: Cleanup bind mount and workspace symlinks
+        if: always()
+        run: |
+          rm -f "$GITHUB_WORKSPACE/.dotnet" "$GITHUB_WORKSPACE/artifacts" || true
+          sudo umount /__w/dotnet-sdk/dotnet-sdk || true
