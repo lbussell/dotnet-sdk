@@ -27,17 +27,17 @@ on:
       blazor_shards:
         description: "Shard count for Microsoft.NET.Sdk.BlazorWebAssembly.Tests"
         required: false
-        default: "4"
+        default: "6"
         type: string
       swa_shards:
         description: "Shard count for Microsoft.NET.Sdk.StaticWebAssets.Tests"
         required: false
-        default: "3"
+        default: "4"
         type: string
       dotnet_new_shards:
         description: "Shard count for dotnet-new.IntegrationTests"
         required: false
-        default: "4"
+        default: "6"
         type: string
       dotnet_tests_shards:
         description: "Shard count for dotnet.Tests"
@@ -93,9 +93,9 @@ jobs:
           MODE="${{ github.event.inputs.mode || 'bake' }}"
           SUITES="${{ github.event.inputs.suites || 'all' }}"
           CACHE_TAG="${{ github.event.inputs.cache_tag || 'megasuites-v1' }}"
-          BLAZOR_SHARDS="${{ github.event.inputs.blazor_shards || '4' }}"
-          SWA_SHARDS="${{ github.event.inputs.swa_shards || '3' }}"
-          DOTNET_NEW_SHARDS="${{ github.event.inputs.dotnet_new_shards || '4' }}"
+          BLAZOR_SHARDS="${{ github.event.inputs.blazor_shards || '6' }}"
+          SWA_SHARDS="${{ github.event.inputs.swa_shards || '4' }}"
+          DOTNET_NEW_SHARDS="${{ github.event.inputs.dotnet_new_shards || '6' }}"
           DOTNET_TESTS_SHARDS="${{ github.event.inputs.dotnet_tests_shards || '6' }}"
 
           # On push, default to offline if eng/ci/megasuite-class-durations.json exists, else bake
@@ -184,6 +184,27 @@ jobs:
             cp -v artifacts/tmp/Debug/testing/testpackages/Microsoft.TemplateSearch.TemplateDiscovery.*.nupkg "$dn_dir/" || true
           fi
 
+          if [ "$SUITES" = "all" ] || [ "$SUITES" = "blazor-swa" ]; then
+            echo "=== Staging .NET 7.0 test runtime for legacy net5.0 ILLink tests ==="
+            mkdir -p "$stage_dir/redist-overlay"
+            curl -sSL https://dot.net/v1/dotnet-install.sh -o "$RUNNER_TEMP/dotnet-install.sh"
+            bash "$RUNNER_TEMP/dotnet-install.sh" --runtime dotnet --channel 7.0 --install-dir "$RUNNER_TEMP/rt7" --no-path
+            mkdir -p "$stage_dir/redist-overlay/shared/Microsoft.NETCore.App"
+            cp -a "$RUNNER_TEMP/rt7/shared/Microsoft.NETCore.App"/7.0.* "$stage_dir/redist-overlay/shared/Microsoft.NETCore.App/"
+            cp -a "$RUNNER_TEMP/rt7/shared/Microsoft.NETCore.App"/7.0.* /opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/shared/Microsoft.NETCore.App/
+          fi
+
+          if [ "$SUITES" = "all" ] || [ "$SUITES" = "dotnet-new" ]; then
+            echo "=== Building Release Microsoft.TemplateEngine.Core for redist overlay (avoids Debug.Assert on legacy net6/net7 F# templates) ==="
+            ./.dotnet/dotnet build src/TemplateEngine/Microsoft.TemplateEngine.Core/Microsoft.TemplateEngine.Core.csproj \
+              -c Release --nologo -tl:off -v:minimal
+            te_core_rel=$(find artifacts/bin/Microsoft.TemplateEngine.Core/Release -name Microsoft.TemplateEngine.Core.dll | head -n 1)
+            sdk_ver=$(ls -1 /opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/sdk | head -n 1)
+            mkdir -p "$stage_dir/redist-overlay/sdk/$sdk_ver"
+            cp -v "$te_core_rel" "$stage_dir/redist-overlay/sdk/$sdk_ver/Microsoft.TemplateEngine.Core.dll"
+            cp -v "$te_core_rel" "/opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/sdk/$sdk_ver/Microsoft.TemplateEngine.Core.dll"
+          fi
+
           # Stage compiled test output directories relative to artifacts/
           for proj in "${PROJECTS[@]}"; do
             dll=$(resolve_target_path "$proj")
@@ -263,7 +284,7 @@ jobs:
               --shards "${{ steps.cfg.outputs.blazor_shards }}" \
               --mode "$PLAN_MODE" \
               --durations "$DUR_FILE" \
-              --split-classes "WasmPublishIntegrationTest,WasmBuildIntegrationTest" \
+              --split-classes "WasmPublishIntegrationTest,WasmBuildIntegrationTest,WasmCompressionTests,WasmBuildIncrementalismTest" \
               --out "$RUNNER_TEMP/plans/blazor.json"
             plan_files+=("$RUNNER_TEMP/plans/blazor.json")
 
@@ -276,6 +297,7 @@ jobs:
               --shards "${{ steps.cfg.outputs.swa_shards }}" \
               --mode "$PLAN_MODE" \
               --durations "$DUR_FILE" \
+              --split-classes "StaticWebAssetsPackIntegrationTest,HotReloadBrowserToolsIntegrationTest,LocalStaticWebAssetsIntegrationTest,ScopedCssIntegrationTest" \
               --node-classes "TypeScriptIntegrationTest" \
               --out "$RUNNER_TEMP/plans/swa.json"
             plan_files+=("$RUNNER_TEMP/plans/swa.json")
@@ -291,7 +313,8 @@ jobs:
               --shards "${{ steps.cfg.outputs.dotnet_new_shards }}" \
               --mode "$PLAN_MODE" \
               --durations "$DUR_FILE" \
-              --split-classes "CommonTemplatesTests" \
+              --split-classes "CommonTemplatesTests,DotnetNewTestTemplatesTests,WebProjectsTests" \
+              --split-display "CommonTemplatesTests.FeaturesSupport=console|classlib" \
               --online-classes "DotnetNewInstallTests,DotnetNewUpdateTests,DotnetNewDetailsTest,DotnetNewUninstallTests,TemplateDiscoveryTests,DotnetNewListTests" \
               --out "$RUNNER_TEMP/plans/dotnet-new.json"
             plan_files+=("$RUNNER_TEMP/plans/dotnet-new.json")
@@ -414,6 +437,9 @@ jobs:
             "$PWD/artifacts/bin/dotnet.Tests" \
             "$PWD/artifacts/bin/Tests"
           zstd -d -T0 -q -c "$RUNNER_TEMP/dl/compiled-test-bins/test-bins.tar.zst" | tar -C "$PWD/artifacts" -xf -
+          if [ -d "$PWD/artifacts/redist-overlay" ]; then
+            cp -a "$PWD/artifacts/redist-overlay/." /opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/
+          fi
 
           MODE="${{ needs.prepare.outputs.mode }}"
           CACHE_TAG="${{ needs.prepare.outputs.cache_tag }}"

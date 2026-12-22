@@ -15,12 +15,19 @@ import argparse
 import glob
 import json
 import os
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def strip_ansi(s):
+    return ANSI_RE.sub("", s)
 
 
 def run_cmd(cmd, cwd=None, env=None):
@@ -47,22 +54,62 @@ def list_mtp_tests(dotnet_bin, dll_path, filter_expr=None):
             f"--list-tests failed (rc={rc}) for filter={filter_expr!r}\nSTDOUT:\n{out[-2000:]}\nSTDERR:\n{err[-2000:]}"
         )
 
+    clean_lines = [strip_ansi(l).rstrip("\r\n") for l in out.splitlines()]
     tests = []
     in_section = False
-    for raw_line in out.splitlines():
-        line = raw_line.rstrip("\r\n")
-        if "The following Tests are available:" in line:
+    summary_total = None
+
+    for line in clean_lines:
+        stripped = line.strip()
+        lower = stripped.lower()
+        if lower.startswith("test run summary") or lower.startswith("test discovery summary"):
+            in_section = False
+            continue
+        m_tot = re.match(r"^total:\s*(\d+)$", lower)
+        if m_tot:
+            summary_total = int(m_tot.group(1))
+            continue
+        m_disc = re.match(r"^discovered\s+(\d+)\s+test", lower)
+        if m_disc:
+            summary_total = int(m_disc.group(1))
+            continue
+        if "the following tests are available" in lower:
             in_section = True
             continue
         if in_section:
-            if not line.strip():
+            if not stripped:
                 continue
-            # MTP stops listing tests when summary / footer lines start without indentation
-            if not line.startswith(" ") and not line.startswith("\t"):
-                if line.startswith("Test run") or line.startswith("total") or line.startswith("Passed"):
-                    break
+            if line.startswith(" ") or line.startswith("\t"):
+                tests.append(stripped)
+            else:
+                in_section = False
+
+    # Fallback for MTP output formats that omit the "The following Tests are available:" header
+    # and print indented test lines directly before the summary.
+    if not tests:
+        for line in clean_lines:
+            stripped = line.strip()
+            lower = stripped.lower()
+            if lower.startswith("test run summary") or lower.startswith("test discovery summary"):
+                break
+            if not stripped:
                 continue
-            tests.append(line.strip())
+            if (line.startswith("  ") or line.startswith("\t")) and not any(
+                lower.startswith(p)
+                for p in ("total:", "failed:", "succeeded:", "passed:", "skipped:", "duration:", "warning ", "info ", "error ")
+            ):
+                tests.append(stripped)
+
+    if filter_expr is None and len(tests) == 0:
+        preview = "\n".join(clean_lines[:60])
+        raise RuntimeError(
+            f"--list-tests parsed 0 tests for {dll_path} (summary_total={summary_total}). Raw output:\n{preview}"
+        )
+    if summary_total is not None and len(tests) != summary_total and summary_total > 0:
+        print(
+            f"[list_mtp_tests] note: parsed {len(tests)} lines vs summary total={summary_total} (filter={bool(filter_expr)})",
+            file=sys.stderr,
+        )
     return tests
 
 
@@ -107,6 +154,15 @@ def cmd_plan(args):
     online_classes = {s.strip() for s in (args.online_classes or "").split(",") if s.strip()}
     node_classes = {s.strip() for s in (args.node_classes or "").split(",") if s.strip()}
 
+    # Parse --split-display entries like "CommonTemplatesTests.FeaturesSupport=console|classlib"
+    split_display = {}
+    for entry in (args.split_display or "").split(","):
+        entry = entry.strip()
+        if not entry or "=" not in entry:
+            continue
+        key, tokens = entry.split("=", 1)
+        split_display[key.strip()] = [t.strip() for t in tokens.split("|") if t.strip()]
+
     class_durs, method_durs = load_durations(args.durations)
 
     print(f"[plan:{suite_name}] Inspecting metadata for {dll_path}", file=sys.stderr)
@@ -131,11 +187,49 @@ def cmd_plan(args):
         if should_split:
             for m in cls["methods"]:
                 m_fqn = f"{full_name}.{m['name']}"
-                # Use exact FullyQualifiedName= match so prefix names never double-match!
-                filt = f"FullyQualifiedName={m_fqn}"
+                short_m = f"{short_name}.{m['name']}"
                 est = method_durs.get(m_fqn)
                 if est is None or est <= 0:
                     est = float(m["estimatedCases"]) * 8.0
+
+                disp_tokens = split_display.get(m_fqn) or split_display.get(short_m)
+                if disp_tokens:
+                    # Probe which MSTest/MTP filter property matches DynamicData parameter values
+                    baseline_m = list_mtp_tests(dotnet_bin, dll_path, filter_expr=f"FullyQualifiedName={m_fqn}")
+                    chosen_prop = None
+                    for prop in ("DisplayName", "Name", "FullyQualifiedName"):
+                        probe_counts = [
+                            len(list_mtp_tests(dotnet_bin, dll_path, filter_expr=f"(FullyQualifiedName={m_fqn}&{prop}~{tok})"))
+                            for tok in disp_tokens
+                        ]
+                        if all(c > 0 for c in probe_counts) and sum(probe_counts) == len(baseline_m):
+                            chosen_prop = prop
+                            print(
+                                f"[plan:{suite_name}] Split {short_m} via {prop}~{disp_tokens} -> counts={probe_counts} (total={len(baseline_m)})",
+                                file=sys.stderr,
+                            )
+                            break
+                    if chosen_prop:
+                        per_tok_est = est / len(disp_tokens)
+                        for tok in disp_tokens:
+                            filt = f"(FullyQualifiedName={m_fqn}&{chosen_prop}~{tok})"
+                            unit = {
+                                "id": f"{m_fqn}[{tok}]",
+                                "filter": filt,
+                                "weight": per_tok_est,
+                                "needs_node": needs_node,
+                                "class": full_name,
+                            }
+                            (online_units if is_online else offline_units).append(unit)
+                        continue
+                    else:
+                        print(
+                            f"[plan:{suite_name}] Could not partition {short_m} by tokens {disp_tokens}; keeping whole method",
+                            file=sys.stderr,
+                        )
+
+                # Use exact FullyQualifiedName= match so prefix names never double-match!
+                filt = f"FullyQualifiedName={m_fqn}"
                 unit = {
                     "id": m_fqn,
                     "filter": filt,
@@ -509,6 +603,7 @@ def main():
     p_plan.add_argument("--mode", choices=["offline", "hybrid", "stock"], default="offline")
     p_plan.add_argument("--durations", default="")
     p_plan.add_argument("--split-classes", default="")
+    p_plan.add_argument("--split-display", default="")
     p_plan.add_argument("--online-classes", default="")
     p_plan.add_argument("--node-classes", default="")
     p_plan.add_argument("--out", default="")
