@@ -379,7 +379,15 @@ jobs:
               | tar -xz -C /usr/local/bin oras
           fi
           ln -s /opt/sdk-cache/dotnet "$PWD/.dotnet"
-          ln -s /opt/sdk-cache/artifacts "$PWD/artifacts"
+          # Keep $PWD/artifacts as a real directory so AppContext.BaseDirectory resolves inside $PWD
+          mkdir -p "$PWD/artifacts/bin"
+          for item in /opt/sdk-cache/artifacts/bin/*; do
+            [ -e "$item" ] || continue
+            base=$(basename "$item")
+            if [ "$base" != "global.json" ]; then
+              ln -s "$item" "$PWD/artifacts/bin/$base"
+            fi
+          done
           chmod +x scripts/PrepareOfflineTestNuGet.sh scripts/ShardTests.py
 
       - name: Download compiled test binaries
@@ -398,8 +406,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Extract directly into /opt/sdk-cache/artifacts so the workspace ./artifacts symlink stays intact
-          zstd -d -T0 -q -c "$RUNNER_TEMP/dl/compiled-test-bins/test-bins.tar.zst" | tar -C /opt/sdk-cache/artifacts -xf -
+          # Remove any pre-existing symlinks for test output dirs before extracting real test bins into $PWD/artifacts
+          rm -rf \
+            "$PWD/artifacts/bin/Microsoft.NET.Sdk.BlazorWebAssembly.Tests" \
+            "$PWD/artifacts/bin/Microsoft.NET.Sdk.StaticWebAssets.Tests" \
+            "$PWD/artifacts/bin/dotnet-new.IntegrationTests" \
+            "$PWD/artifacts/bin/dotnet.Tests" \
+            "$PWD/artifacts/bin/Tests"
+          zstd -d -T0 -q -c "$RUNNER_TEMP/dl/compiled-test-bins/test-bins.tar.zst" | tar -C "$PWD/artifacts" -xf -
 
           MODE="${{ needs.prepare.outputs.mode }}"
           CACHE_TAG="${{ needs.prepare.outputs.cache_tag }}"
@@ -467,6 +481,10 @@ jobs:
 
           start_ms=$(date +%s%3N)
           set +e
+          DOTNET_SDK_TEST_ASSETS_DIRECTORY="$PWD/test/TestAssets" \
+          DOTNET_SDK_TEST_EXECUTION_DIRECTORY="$PWD/artifacts/tmp/Debug/testing" \
+          DOTNET_SDK_ARTIFACTS_DIR="$PWD/artifacts" \
+          DOTNET_SDK_TEST_REPO_TEMPLATE_PACKAGES="$PWD/template_feed" \
           NUGET_HTTP_CACHE_PATH="$http_cache" \
           NUGET_PLUGINS_CACHE_PATH="$plugins_cache" \
           NUGET_SCRATCH="$scratch_dir" \
