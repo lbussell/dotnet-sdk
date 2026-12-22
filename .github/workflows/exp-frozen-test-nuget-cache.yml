@@ -47,13 +47,38 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export DOTNET_SYSTEM_NET_SECURITY_NOREVOCATIONCHECKBYDEFAULT=true
           start_ms=$(date +%s%3N)
+
+          ./eng/common/build.sh \
+            --restore \
+            --projects "$PWD/src/Layout/redist/redist.csproj" \
+            /p:SkipUsingCrossgen=true \
+            /p:SkipBuildingInstallers=true \
+            /p:SkipBuildingArchives=true \
+            /p:_ShouldPublishDotnetAot=false
+
+          # Restore projects invoked imperatively via <MSBuild> in GenerateLayout.targets
+          for p in \
+            src/Layout/redist/tools/tool_fsc.csproj \
+            src/BlazorWasmSdk/Tool/Microsoft.NET.Sdk.BlazorWebAssembly.Tool.csproj \
+            src/StaticWebAssetsSdk/Tool/Microsoft.NET.Sdk.StaticWebAssets.Tool.csproj \
+            src/RazorSdk/Tool/Microsoft.NET.Sdk.Razor.Tool.csproj \
+            src/Containers/Microsoft.NET.Build.Containers/Microsoft.NET.Build.Containers.csproj \
+            src/WebSdk/Worker/Tasks/Microsoft.NET.Sdk.Worker.Tasks.csproj \
+            src/WebSdk/ProjectSystem/Tasks/Microsoft.NET.Sdk.Web.ProjectSystem.Tasks.csproj \
+            src/WebSdk/Web/Tasks/Microsoft.NET.Sdk.Web.Tasks.csproj \
+            src/WebSdk/Publish/Tasks/Microsoft.NET.Sdk.Publish.Tasks.csproj; do
+            ./.dotnet/dotnet restore "$p" -p:Configuration=Debug --nologo -v:minimal
+          done
+
           ./build.sh \
             --projects "$PWD/src/Layout/redist/redist.csproj" \
             /p:SkipUsingCrossgen=true \
             /p:SkipBuildingInstallers=true \
             /p:SkipBuildingArchives=true \
             /p:_ShouldPublishDotnetAot=false
+
           end_ms=$(date +%s%3N)
           echo "Lean redist build elapsed: $(( (end_ms - start_ms) / 1000 )).$(printf '%03d' $(( (end_ms - start_ms) % 1000 )))s"
           ls -la artifacts/bin/redist/Debug/dotnet/dotnet
