@@ -2,6 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 #:property RollForward=LatestMajor
+#:property PublishAot=false
 
 // Inspects a compiled MSTest assembly using System.Reflection.Metadata and prints JSON
 // describing every concrete [TestClass] and its [TestMethod]s (including inherited methods
@@ -13,6 +14,7 @@
 using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
+using System.Text;
 using System.Text.Json;
 
 if (args.Length < 1)
@@ -206,14 +208,39 @@ foreach (var th in reader.TypeDefinitions)
         methods));
 }
 
-var output = new
+var orderedClasses = classes.OrderBy(c => c.fullName, StringComparer.Ordinal).ToList();
+using var ms = new MemoryStream();
+using (var writer = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = true }))
 {
-    assembly = Path.GetFileNameWithoutExtension(dllPath),
-    assemblyPath = dllPath,
-    classes = classes.OrderBy(c => c.fullName, StringComparer.Ordinal).ToList()
-};
+    writer.WriteStartObject();
+    writer.WriteString("assembly", Path.GetFileNameWithoutExtension(dllPath));
+    writer.WriteString("assemblyPath", dllPath);
+    writer.WriteStartArray("classes");
+    foreach (var c in orderedClasses)
+    {
+        writer.WriteStartObject();
+        writer.WriteString("fullName", c.fullName);
+        writer.WriteString("shortName", c.shortName);
+        writer.WriteBoolean("doNotParallelize", c.doNotParallelize);
+        writer.WriteStartArray("methods");
+        foreach (var m in c.methods)
+        {
+            writer.WriteStartObject();
+            writer.WriteString("name", m.name);
+            writer.WriteNumber("dataRows", m.dataRows);
+            writer.WriteBoolean("hasDynamicData", m.hasDynamicData);
+            writer.WriteBoolean("isIgnored", m.isIgnored);
+            writer.WriteNumber("estimatedCases", m.estimatedCases);
+            writer.WriteEndObject();
+        }
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+    }
+    writer.WriteEndArray();
+    writer.WriteEndObject();
+}
 
-Console.WriteLine(JsonSerializer.Serialize(output, new JsonSerializerOptions { WriteIndented = true }));
+Console.WriteLine(Encoding.UTF8.GetString(ms.ToArray()));
 return 0;
 
 record MethodEntry(string name, int dataRows, bool hasDynamicData, bool isIgnored, int estimatedCases);

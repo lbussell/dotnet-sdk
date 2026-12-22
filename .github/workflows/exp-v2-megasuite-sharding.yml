@@ -154,10 +154,21 @@ jobs:
             )
           fi
 
-          # Also compile Microsoft.NET.Build.Tests once if running all to verify GivenThatWeWantToFloatWarningLevels fix compiles cleanly
-          if [ "$SUITES" = "all" ]; then
-            ./.dotnet/dotnet build test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj -c Debug --nologo -tl:off -v:minimal
-          fi
+          resolve_target_path() {
+            local proj="$1"
+            local dll
+            dll=$(./.dotnet/dotnet msbuild "$proj" -nologo -getProperty:TargetPath -p:Configuration=Debug | tr -d '\r')
+            if [ -z "$dll" ]; then
+              local tfm
+              tfm=$(./.dotnet/dotnet msbuild "$proj" -nologo -getProperty:TargetFrameworks -p:Configuration=Debug | tr -d '\r' | cut -d';' -f1)
+              dll=$(./.dotnet/dotnet msbuild "$proj" -nologo -getProperty:TargetPath -p:Configuration=Debug -p:TargetFramework="$tfm" | tr -d '\r')
+            fi
+            if [ -z "$dll" ] || [ ! -f "$dll" ]; then
+              echo "ERROR: Could not resolve TargetPath for $proj (got '$dll')" >&2
+              exit 1
+            fi
+            echo "$dll"
+          }
 
           for proj in "${PROJECTS[@]}"; do
             echo "=== Building $proj ==="
@@ -168,14 +179,14 @@ jobs:
             echo "=== Packing Microsoft.TemplateSearch.TemplateDiscovery ==="
             ./.dotnet/dotnet pack src/TemplateEngine/Tools/Microsoft.TemplateSearch.TemplateDiscovery/Microsoft.TemplateSearch.TemplateDiscovery.csproj \
               -c Debug --nologo -tl:off -v:minimal
-            dn_dll=$(./.dotnet/dotnet msbuild test/dotnet-new.IntegrationTests/dotnet-new.IntegrationTests.csproj -nologo -getProperty:TargetPath -p:Configuration=Debug | tr -d '\r')
+            dn_dll=$(resolve_target_path test/dotnet-new.IntegrationTests/dotnet-new.IntegrationTests.csproj)
             dn_dir="$(dirname "$dn_dll")"
             cp -v artifacts/tmp/Debug/testing/testpackages/Microsoft.TemplateSearch.TemplateDiscovery.*.nupkg "$dn_dir/" || true
           fi
 
           # Stage compiled test output directories relative to artifacts/
           for proj in "${PROJECTS[@]}"; do
-            dll=$(./.dotnet/dotnet msbuild "$proj" -nologo -getProperty:TargetPath -p:Configuration=Debug | tr -d '\r')
+            dll=$(resolve_target_path "$proj")
             out_dir="$(dirname "$dll")"
             rel_dir="${out_dir#$PWD/artifacts/}"
             echo "Staging artifacts/$rel_dir (dll=$dll)"
@@ -223,11 +234,27 @@ jobs:
             PLAN_MODE="offline"
           fi
 
+          resolve_target_path() {
+            local proj="$1"
+            local dll
+            dll=$(./.dotnet/dotnet msbuild "$proj" -nologo -getProperty:TargetPath -p:Configuration=Debug | tr -d '\r')
+            if [ -z "$dll" ]; then
+              local tfm
+              tfm=$(./.dotnet/dotnet msbuild "$proj" -nologo -getProperty:TargetFrameworks -p:Configuration=Debug | tr -d '\r' | cut -d';' -f1)
+              dll=$(./.dotnet/dotnet msbuild "$proj" -nologo -getProperty:TargetPath -p:Configuration=Debug -p:TargetFramework="$tfm" | tr -d '\r')
+            fi
+            if [ -z "$dll" ] || [ ! -f "$dll" ]; then
+              echo "ERROR: Could not resolve TargetPath for $proj (got '$dll')" >&2
+              exit 1
+            fi
+            echo "$dll"
+          }
+
           mkdir -p "$RUNNER_TEMP/plans"
           plan_files=()
 
           if [ "$SUITES" = "all" ] || [ "$SUITES" = "blazor-swa" ]; then
-            blazor_dll=$(./.dotnet/dotnet msbuild test/Microsoft.NET.Sdk.BlazorWebAssembly.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.Tests.csproj -nologo -getProperty:TargetPath -p:Configuration=Debug | tr -d '\r')
+            blazor_dll=$(resolve_target_path test/Microsoft.NET.Sdk.BlazorWebAssembly.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.Tests.csproj)
             python3 scripts/ShardTests.py plan \
               --dotnet "$PWD/.dotnet/dotnet" \
               --assembly "$blazor_dll" \
@@ -240,7 +267,7 @@ jobs:
               --out "$RUNNER_TEMP/plans/blazor.json"
             plan_files+=("$RUNNER_TEMP/plans/blazor.json")
 
-            swa_dll=$(./.dotnet/dotnet msbuild test/Microsoft.NET.Sdk.StaticWebAssets.Tests/Microsoft.NET.Sdk.StaticWebAssets.Tests.csproj -nologo -getProperty:TargetPath -p:Configuration=Debug | tr -d '\r')
+            swa_dll=$(resolve_target_path test/Microsoft.NET.Sdk.StaticWebAssets.Tests/Microsoft.NET.Sdk.StaticWebAssets.Tests.csproj)
             python3 scripts/ShardTests.py plan \
               --dotnet "$PWD/.dotnet/dotnet" \
               --assembly "$swa_dll" \
@@ -255,7 +282,7 @@ jobs:
           fi
 
           if [ "$SUITES" = "all" ] || [ "$SUITES" = "dotnet-new" ]; then
-            dn_dll=$(./.dotnet/dotnet msbuild test/dotnet-new.IntegrationTests/dotnet-new.IntegrationTests.csproj -nologo -getProperty:TargetPath -p:Configuration=Debug | tr -d '\r')
+            dn_dll=$(resolve_target_path test/dotnet-new.IntegrationTests/dotnet-new.IntegrationTests.csproj)
             python3 scripts/ShardTests.py plan \
               --dotnet "$PWD/.dotnet/dotnet" \
               --assembly "$dn_dll" \
@@ -271,7 +298,7 @@ jobs:
           fi
 
           if [ "$SUITES" = "dotnet-tests" ]; then
-            dt_dll=$(./.dotnet/dotnet msbuild test/dotnet.Tests/dotnet.Tests.csproj -nologo -getProperty:TargetPath -p:Configuration=Debug | tr -d '\r')
+            dt_dll=$(resolve_target_path test/dotnet.Tests/dotnet.Tests.csproj)
             python3 scripts/ShardTests.py plan \
               --dotnet "$PWD/.dotnet/dotnet" \
               --assembly "$dt_dll" \
@@ -524,7 +551,7 @@ jobs:
 
   finalize:
     needs: [prepare, run-shard]
-    if: always()
+    if: always() && needs.prepare.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
