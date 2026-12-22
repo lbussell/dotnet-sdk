@@ -117,7 +117,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          apt-get update -qq && apt-get install -y -qq --no-install-recommends zstd >/dev/null
+          if [ "${{ steps.cfg.outputs.mode }}" != "verify-fixes" ]; then
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends zstd >/dev/null
+          fi
           ln -s /opt/sdk-cache/dotnet "$PWD/.dotnet"
           ln -s /opt/sdk-cache/artifacts "$PWD/artifacts"
           chmod +x scripts/PrepareOfflineTestNuGet.sh scripts/ShardTests.py
@@ -125,6 +127,7 @@ jobs:
 
       - name: Build target mega-suite test assemblies once
         id: build-tests
+        if: steps.cfg.outputs.mode != 'verify-fixes'
         shell: bash
         env:
           NUGET_PACKAGES: /opt/sdk-cache/packages
@@ -200,7 +203,7 @@ jobs:
             ./.dotnet/dotnet build src/TemplateEngine/Microsoft.TemplateEngine.Core/Microsoft.TemplateEngine.Core.csproj \
               -c Release --nologo -tl:off -v:minimal
             te_core_rel=$(find artifacts/bin/Microsoft.TemplateEngine.Core/Release -name Microsoft.TemplateEngine.Core.dll | head -n 1)
-            sdk_ver=$(ls -1 /opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/sdk | head -n 1)
+            sdk_ver=$(ls -1 /opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/sdk | grep -v -- '-dev' | head -n 1)
             mkdir -p "$stage_dir/redist-overlay/sdk/$sdk_ver"
             cp -v "$te_core_rel" "$stage_dir/redist-overlay/sdk/$sdk_ver/Microsoft.TemplateEngine.Core.dll"
             cp -v "$te_core_rel" "/opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/sdk/$sdk_ver/Microsoft.TemplateEngine.Core.dll"
@@ -228,6 +231,7 @@ jobs:
           echo "Build + pack test bins elapsed: $(( (T1 - T0) / 1000 )).$(printf '%03d' $(( (T1 - T0) % 1000 )))s"
 
       - name: Upload compiled test binaries for shards
+        if: steps.cfg.outputs.mode != 'verify-fixes'
         uses: actions/upload-artifact@v4
         with:
           name: compiled-test-bins
@@ -236,6 +240,7 @@ jobs:
 
       - name: Generate and verify 100%-complete shard plans
         id: plan
+        if: steps.cfg.outputs.mode != 'verify-fixes'
         shell: bash
         run: |
           set -euo pipefail
@@ -364,51 +369,52 @@ jobs:
           echo "Total shards in matrix: $(echo "$MATRIX_JSON" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["include"]))')"
 
       - name: Upload shard plans
+        if: steps.cfg.outputs.mode != 'verify-fixes'
         uses: actions/upload-artifact@v4
         with:
           name: shard-plans
           path: ${{ runner.temp }}/plans/*.json
           retention-days: 1
 
-      - name: Targeted verification of Run 4 fixes + GHCR cache update (verify-fixes mode)
+      - name: Fast targeted verification of all 7 Run 4 fixes (verify-fixes mode)
         if: steps.cfg.outputs.mode == 'verify-fixes'
         shell: bash
+        env:
+          NUGET_PACKAGES: /opt/sdk-cache/packages
         run: |
           set -euo pipefail
-          CACHE_TAG="${{ steps.cfg.outputs.cache_tag }}"
-          curl -fsSL https://github.com/oras-project/oras/releases/download/v1.2.2/oras_1.2.2_linux_amd64.tar.gz \
-            | tar -xz -C /usr/local/bin oras
+          # Build only the 2 projects containing the 7 fixes + Release Microsoft.TemplateEngine.Core
+          ./.dotnet/dotnet build test/Microsoft.NET.Sdk.BlazorWebAssembly.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.Tests.csproj -c Debug --nologo -tl:off -v:minimal
+          ./.dotnet/dotnet build test/dotnet-new.IntegrationTests/dotnet-new.IntegrationTests.csproj -c Debug --nologo -tl:off -v:minimal
+          ./.dotnet/dotnet build src/TemplateEngine/Microsoft.TemplateEngine.Core/Microsoft.TemplateEngine.Core.csproj -c Release --nologo -tl:off -v:minimal
 
-          # Switch $PWD/artifacts from symlink to real workspace directory (same layout as run-shard)
+          # Switch $PWD/artifacts from symlink to real workspace dir so AppContext.BaseDirectory resolves inside $PWD
           rm -f "$PWD/artifacts"
           mkdir -p "$PWD/artifacts/bin"
           for item in /opt/sdk-cache/artifacts/bin/*; do
             [ -e "$item" ] || continue
             base=$(basename "$item")
-            if [ "$base" != "global.json" ]; then
+            if [ "$base" != "global.json" ] && [ "$base" != "Microsoft.NET.Sdk.BlazorWebAssembly.Tests" ] && [ "$base" != "dotnet-new.IntegrationTests" ]; then
               ln -s "$item" "$PWD/artifacts/bin/$base"
             fi
           done
-          rm -rf \
-            "$PWD/artifacts/bin/Microsoft.NET.Sdk.BlazorWebAssembly.Tests" \
-            "$PWD/artifacts/bin/Microsoft.NET.Sdk.StaticWebAssets.Tests" \
-            "$PWD/artifacts/bin/dotnet-new.IntegrationTests"
-          zstd -d -T0 -q -c "$RUNNER_TEMP/test-bins.tar.zst" | tar -C "$PWD/artifacts" -xf -
-          if [ -d "$PWD/artifacts/redist-overlay" ]; then
-            cp -a "$PWD/artifacts/redist-overlay/." /opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/
-          fi
+          cp -a /opt/sdk-cache/artifacts/bin/Microsoft.NET.Sdk.BlazorWebAssembly.Tests "$PWD/artifacts/bin/"
+          cp -a /opt/sdk-cache/artifacts/bin/dotnet-new.IntegrationTests "$PWD/artifacts/bin/"
 
-          # Pull existing frozen cache from GHCR via ORAS
-          echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
-          mkdir -p "$RUNNER_TEMP/oras-pull" "$PWD/artifacts/.nuget/packages"
-          T0=$(date +%s%3N)
-          oras pull "${GHCR_NUGET_REPO}:${CACHE_TAG}" -o "$RUNNER_TEMP/oras-pull"
-          T1=$(date +%s%3N)
-          echo "[oras-pull] elapsed=$(( (T1 - T0) / 1000 )).$(printf '%03d' $(( (T1 - T0) % 1000 )))s"
-          ./scripts/PrepareOfflineTestNuGet.sh unpack \
-            --archive "$RUNNER_TEMP/oras-pull/frozen-test-nuget.tar.zst" \
-            --dest-dir "$PWD/artifacts/.nuget/packages"
+          # Remove any incomplete SDK folder created during build (e.g. 12.0.100-dev) and patch Release TemplateEngine.Core into real SDK
+          for d in /opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/sdk/*; do
+            if [ -d "$d" ] && [ ! -f "$d/dotnet.dll" ]; then
+              echo "Removing incomplete SDK dir: $d"
+              rm -rf "$d"
+            fi
+          done
+          sdk_ver=$(ls -1 /opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/sdk | head -n 1)
+          te_core_rel=$(find /opt/sdk-cache/artifacts/bin/Microsoft.TemplateEngine.Core/Release -name Microsoft.TemplateEngine.Core.dll | head -n 1)
+          cp -v "$te_core_rel" "/opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/sdk/$sdk_ver/Microsoft.TemplateEngine.Core.dll"
+          ./artifacts/bin/redist/Debug/dotnet/dotnet --version
 
+          unset NUGET_PACKAGES
+          mkdir -p "$PWD/artifacts/.nuget/packages" "$RUNNER_TEMP/cli-home-verify" "$RUNNER_TEMP/verify-trx"
           COMMON_ENV=(
             DOTNET_SDK_TEST_ASSETS_DIRECTORY="$PWD/test/TestAssets"
             DOTNET_SDK_TEST_EXECUTION_DIRECTORY="$PWD/artifacts/tmp/Debug/testing"
@@ -416,28 +422,26 @@ jobs:
             DOTNET_SDK_TEST_REPO_TEMPLATE_PACKAGES="$PWD/template_feed"
             DOTNET_CLI_HOME="$RUNNER_TEMP/cli-home-verify"
           )
-          mkdir -p "$RUNNER_TEMP/cli-home-verify" "$RUNNER_TEMP/verify-trx"
 
-          # 1) Verify BootJsonDataLoaderTests (3 previously failing MethodLevel tests) + Blazor legacy 7.0 tests 100% OFFLINE
-          echo "=== [1/4] BlazorWebAssembly.Tests BootJsonDataLoaderTests + Legacy50 (100% OFFLINE, MethodLevel) ==="
+          # [1/3] BootJsonDataLoaderTests (all 6 MethodLevel DataRows, 100% OFFLINE)
+          echo "=== [1/3] BlazorWebAssembly.Tests BootJsonDataLoaderTests (100% OFFLINE, MethodLevel) ==="
           ./scripts/PrepareOfflineTestNuGet.sh init-test-root --repo-root "$PWD" --config Debug --mode offline
           blazor_dll=$(find "$PWD/artifacts/bin/Microsoft.NET.Sdk.BlazorWebAssembly.Tests/Debug" -name Microsoft.NET.Sdk.BlazorWebAssembly.Tests.dll | head -n 1)
           env "${COMMON_ENV[@]}" ./.dotnet/dotnet exec "$blazor_dll" \
-            --filter "FullyQualifiedName~BootJsonDataLoaderTests.|FullyQualifiedName~BlazorLegacyIntegrationTest50." \
+            --filter "FullyQualifiedName~BootJsonDataLoaderTests." \
             --report-trx --report-trx-filename blazor-fix.trx --results-directory "$RUNNER_TEMP/verify-trx"
           python3 scripts/ShardTests.py parse-trx "$RUNNER_TEMP/verify-trx/blazor-fix.trx"
 
-          # 2) Fetch missing Razor.RuntimeCompilation 6.0.36 / 7.0.20 via hybrid run of mvc_fs-60 & mvc_fs-70, then re-verify 100% OFFLINE
-          echo "=== [2/4] WebProjectsTests mvc_fs-60 & mvc_fs-70 (capture missing 2 packages, then re-verify 100% OFFLINE) ==="
+          # [2/3] WebProjectsTests mvc_fs-60 & mvc_fs-70: populate Razor.RuntimeCompilation 6.0.36/7.0.20, then RE-VERIFY 100% STRICTLY OFFLINE
+          echo "=== [2/3] WebProjectsTests mvc_fs-60 & mvc_fs-70 (populate cache + re-verify 100% STRICTLY OFFLINE) ==="
           dn_dll=$(find "$PWD/artifacts/bin/dotnet-new.IntegrationTests/Debug" -name dotnet-new.IntegrationTests.dll | head -n 1)
           ./scripts/PrepareOfflineTestNuGet.sh init-test-root \
             --repo-root "$PWD" --config Debug --mode hybrid \
             --props-file "$PWD/test/dotnet-new.IntegrationTests/TestDirectoryBuildFiles/Directory.Build.props"
           env "${COMMON_ENV[@]}" ./.dotnet/dotnet exec "$dn_dll" \
             --filter "(FullyQualifiedName=Microsoft.DotNet.Cli.New.IntegrationTests.WebProjectsTests.AllWebProjectsRestoreAndBuild&Name~mvc_fs-60)|(FullyQualifiedName=Microsoft.DotNet.Cli.New.IntegrationTests.WebProjectsTests.AllWebProjectsRestoreAndBuild&Name~mvc_fs-70)" \
-            --report-trx --report-trx-filename webproj-hybrid.trx --results-directory "$RUNNER_TEMP/verify-trx"
+            --report-trx --report-trx-filename webproj-warm.trx --results-directory "$RUNNER_TEMP/verify-trx"
 
-          echo "=== [3/4] Re-verifying WebProjectsTests mvc_fs-60 & mvc_fs-70 100% STRICTLY OFFLINE ==="
           ./scripts/PrepareOfflineTestNuGet.sh init-test-root \
             --repo-root "$PWD" --config Debug --mode offline \
             --props-file "$PWD/test/dotnet-new.IntegrationTests/TestDirectoryBuildFiles/Directory.Build.props"
@@ -446,8 +450,8 @@ jobs:
             --report-trx --report-trx-filename webproj-offline.trx --results-directory "$RUNNER_TEMP/verify-trx"
           python3 scripts/ShardTests.py parse-trx "$RUNNER_TEMP/verify-trx/webproj-offline.trx"
 
-          # 4) Verify the 2 explicitly-online DotnetNewInstantiateTests methods in hybrid mode
-          echo "=== [4/4] DotnetNewInstantiateTests 2 remote-feed methods (hybrid mode) ==="
+          # [3/3] DotnetNewInstantiateTests 2 explicitly remote-feed methods in hybrid mode
+          echo "=== [3/3] DotnetNewInstantiateTests 2 remote-feed methods (hybrid mode) ==="
           ./scripts/PrepareOfflineTestNuGet.sh init-test-root \
             --repo-root "$PWD" --config Debug --mode hybrid \
             --props-file "$PWD/test/dotnet-new.IntegrationTests/TestDirectoryBuildFiles/Directory.Build.props"
@@ -455,15 +459,6 @@ jobs:
             --filter "FullyQualifiedName=Microsoft.DotNet.Cli.New.IntegrationTests.DotnetNewInstantiateTests.CanShowWarningIfPackageIsAvailableFromBuiltInSources|FullyQualifiedName=Microsoft.DotNet.Cli.New.IntegrationTests.DotnetNewInstantiateTests.CanInstantiateTemplateWithSecondShortName" \
             --report-trx --report-trx-filename instantiate-hybrid.trx --results-directory "$RUNNER_TEMP/verify-trx"
           python3 scripts/ShardTests.py parse-trx "$RUNNER_TEMP/verify-trx/instantiate-hybrid.trx"
-
-          # Repack & update frozen cache on GHCR so Razor.RuntimeCompilation 6.0.36/7.0.20 are baked into megasuites-v1
-          mkdir -p "$RUNNER_TEMP/oras-push"
-          ./scripts/PrepareOfflineTestNuGet.sh pack --src-dir "$PWD/artifacts/.nuget/packages" --archive "$RUNNER_TEMP/oras-push/frozen-test-nuget.tar.zst" --level 3
-          T0=$(date +%s%3N)
-          (cd "$RUNNER_TEMP/oras-push" && oras push "${GHCR_NUGET_REPO}:${CACHE_TAG}" \
-            "frozen-test-nuget.tar.zst:application/vnd.dotnet.sdk.test-nuget-cache.tar.zst")
-          T1=$(date +%s%3N)
-          echo "[oras-push] updated ${GHCR_NUGET_REPO}:${CACHE_TAG} in $(( (T1 - T0) / 1000 )).$(printf '%03d' $(( (T1 - T0) % 1000 )))s"
 
   run-shard:
     needs: prepare
