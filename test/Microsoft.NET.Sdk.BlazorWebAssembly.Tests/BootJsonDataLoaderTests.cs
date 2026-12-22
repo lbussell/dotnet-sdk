@@ -13,7 +13,7 @@ public class BootJsonDataLoaderTests : SdkTest
     [DataRow(false)]
     public void ParseBootData_ReadsAppSettingsAssets(bool loadIntoVfs)
     {
-        var bootConfigPath = Path.Combine(TestAssetsManager.CreateTestDirectory().Path, "dotnet.boot.js");
+        var bootConfigPath = Path.Combine(TestAssetsManager.CreateTestDirectory(identifier: loadIntoVfs.ToString()).Path, "dotnet.boot.js");
         File.WriteAllText(bootConfigPath, $$"""
             export const config = /*json-start*/{
               "appsettings": null,
@@ -67,7 +67,7 @@ public class BootJsonDataLoaderTests : SdkTest
     [DataRow("appsettings")]
     public void ParseBootData_ReadsLegacySettings(string settingsProperty)
     {
-        var bootConfigPath = Path.Combine(TestAssetsManager.CreateTestDirectory().Path, "blazor.boot.json");
+        var bootConfigPath = Path.Combine(TestAssetsManager.CreateTestDirectory(identifier: settingsProperty).Path, "blazor.boot.json");
         File.WriteAllText(bootConfigPath, $$"""
             {
               "{{settingsProperty}}": ["../appsettings.json", "../appsettings.development.json"],
@@ -89,7 +89,7 @@ public class BootJsonDataLoaderTests : SdkTest
     [DataRow(false)]
     public void ParseBootData_PreservesEmptyOrMissingSettings(bool includeEmptySettings)
     {
-        var bootConfigPath = Path.Combine(TestAssetsManager.CreateTestDirectory().Path, "blazor.boot.json");
+        var bootConfigPath = Path.Combine(TestAssetsManager.CreateTestDirectory(identifier: includeEmptySettings.ToString()).Path, "blazor.boot.json");
         File.WriteAllText(bootConfigPath, includeEmptySettings
             ? """{"resources": {"appsettings": []}}"""
             : """{"resources": {}}""");

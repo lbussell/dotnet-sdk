@@ -152,9 +152,15 @@ def cmd_plan(args):
 
     split_classes = {s.strip() for s in (args.split_classes or "").split(",") if s.strip()}
     online_classes = {s.strip() for s in (args.online_classes or "").split(",") if s.strip()}
+    online_methods = {s.strip() for s in (args.online_methods or "").split(",") if s.strip()}
     node_classes = {s.strip() for s in (args.node_classes or "").split(",") if s.strip()}
 
-    # Parse --split-display entries like "CommonTemplatesTests.FeaturesSupport=console|classlib"
+    # Automatically split any class that has method-level online overrides
+    for om in online_methods:
+        if "." in om:
+            split_classes.add(om.rsplit(".", 1)[0])
+
+    # Parse --split-display entries like "CommonTemplatesTests.FeaturesSupport=console+net8.0|console+!net8.0|classlib+netstandard|classlib+!netstandard"
     split_display = {}
     for entry in (args.split_display or "").split(","):
         entry = entry.strip()
@@ -162,6 +168,18 @@ def cmd_plan(args):
             continue
         key, tokens = entry.split("=", 1)
         split_display[key.strip()] = [t.strip() for t in tokens.split("|") if t.strip()]
+
+    def build_clause(prop, spec):
+        parts = []
+        for sub in spec.split("+"):
+            sub = sub.strip()
+            if not sub:
+                continue
+            if sub.startswith("!"):
+                parts.append(f"{prop}!~{sub[1:]}")
+            else:
+                parts.append(f"{prop}~{sub}")
+        return "&".join(parts)
 
     class_durs, method_durs = load_durations(args.durations)
 
@@ -180,7 +198,7 @@ def cmd_plan(args):
     for cls in meta["classes"]:
         full_name = cls["fullName"]
         short_name = cls["shortName"]
-        is_online = full_name in online_classes or short_name in online_classes
+        cls_is_online = full_name in online_classes or short_name in online_classes
         needs_node = full_name in node_classes or short_name in node_classes
         should_split = full_name in split_classes or short_name in split_classes
 
@@ -188,6 +206,7 @@ def cmd_plan(args):
             for m in cls["methods"]:
                 m_fqn = f"{full_name}.{m['name']}"
                 short_m = f"{short_name}.{m['name']}"
+                is_online = cls_is_online or (m_fqn in online_methods) or (short_m in online_methods)
                 est = method_durs.get(m_fqn)
                 if est is None or est <= 0:
                     est = float(m["estimatedCases"]) * 8.0
@@ -197,9 +216,10 @@ def cmd_plan(args):
                     # Probe which MSTest/MTP filter property matches DynamicData parameter values
                     baseline_m = list_mtp_tests(dotnet_bin, dll_path, filter_expr=f"FullyQualifiedName={m_fqn}")
                     chosen_prop = None
+                    probe_counts = []
                     for prop in ("DisplayName", "Name", "FullyQualifiedName"):
                         probe_counts = [
-                            len(list_mtp_tests(dotnet_bin, dll_path, filter_expr=f"(FullyQualifiedName={m_fqn}&{prop}~{tok})"))
+                            len(list_mtp_tests(dotnet_bin, dll_path, filter_expr=f"(FullyQualifiedName={m_fqn}&{build_clause(prop, tok)})"))
                             for tok in disp_tokens
                         ]
                         if all(c > 0 for c in probe_counts) and sum(probe_counts) == len(baseline_m):
@@ -210,13 +230,13 @@ def cmd_plan(args):
                             )
                             break
                     if chosen_prop:
-                        per_tok_est = est / len(disp_tokens)
-                        for tok in disp_tokens:
-                            filt = f"(FullyQualifiedName={m_fqn}&{chosen_prop}~{tok})"
+                        total_c = max(1, sum(probe_counts))
+                        for tok, cnt in zip(disp_tokens, probe_counts):
+                            filt = f"(FullyQualifiedName={m_fqn}&{build_clause(chosen_prop, tok)})"
                             unit = {
                                 "id": f"{m_fqn}[{tok}]",
                                 "filter": filt,
-                                "weight": per_tok_est,
+                                "weight": est * (cnt / total_c),
                                 "needs_node": needs_node,
                                 "class": full_name,
                             }
@@ -252,7 +272,7 @@ def cmd_plan(args):
                 "needs_node": needs_node,
                 "class": full_name,
             }
-            (online_units if is_online else offline_units).append(unit)
+            (online_units if cls_is_online else offline_units).append(unit)
 
     total_shards = max(1, args.shards)
     reserve_online_shard = bool(online_units) and args.mode == "offline"
@@ -605,6 +625,7 @@ def main():
     p_plan.add_argument("--split-classes", default="")
     p_plan.add_argument("--split-display", default="")
     p_plan.add_argument("--online-classes", default="")
+    p_plan.add_argument("--online-methods", default="")
     p_plan.add_argument("--node-classes", default="")
     p_plan.add_argument("--out", default="")
 
