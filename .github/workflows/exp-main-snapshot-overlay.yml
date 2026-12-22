@@ -1,0 +1,575 @@
+name: "Exp 2: Main Snapshot + PR Delta Overlay"
+
+on:
+  push:
+    branches:
+      - 'exp/gha-main-snapshot-overlay'
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_SESSIONID: gha-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  DOTNET_NOLOGO: 1
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 1
+  DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: 0
+  DOTNET_INSTALL_TEST_RUNTIMES: false
+  DOTNET_MULTILEVEL_LOOKUP: 0
+  DOTNET_INSTALL_DIR: ${{ github.workspace }}/.dotnet
+  NUGET_PACKAGES: ${{ github.workspace }}/.packages
+  BUILD_CONFIG: Debug
+  CACHE_VER: v1
+
+jobs:
+  snapshot-or-overlay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Restore .dotnet toolchain cache
+        id: restore-dotnet
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .dotnet
+          key: exp2-overlay-${{ env.CACHE_VER }}-dotnet-${{ runner.os }}-${{ hashFiles('global.json') }}
+
+      - name: Restore pruned .packages cache
+        id: restore-packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .packages
+          key: exp2-overlay-${{ env.CACHE_VER }}-packages-${{ runner.os }}-${{ hashFiles('global.json', 'Directory.Packages.props', 'eng/Versions.props', 'eng/Version.Details.props') }}
+
+      - name: Restore main SDK snapshot cache
+        id: restore-snapshot
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            artifacts/bin
+            artifacts/obj
+            artifacts/tmp/testing/global.json
+            artifacts/.snapshot-epoch
+          key: exp2-overlay-${{ env.CACHE_VER }}-snapshot-${{ runner.os }}-${{ hashFiles('global.json', 'Directory.Packages.props', 'eng/Versions.props', 'eng/Version.Details.props', 'src/Layout/redist/redist.csproj') }}
+
+      - name: Determine execution mode
+        id: mode
+        run: |
+          if [[ "${{ steps.restore-dotnet.outputs.cache-hit }}" == "true" && \
+                "${{ steps.restore-packages.outputs.cache-hit }}" == "true" && \
+                "${{ steps.restore-snapshot.outputs.cache-hit }}" == "true" ]]; then
+            echo "run_mode=overlay" >> "$GITHUB_OUTPUT"
+            echo "=== MODE: PR DELTA OVERLAY (all 3 caches hit; read-only cache mode) ==="
+          else
+            echo "run_mode=seed" >> "$GITHUB_OUTPUT"
+            echo "=== MODE: MAIN SNAPSHOT SEED (dotnet=${{ steps.restore-dotnet.outputs.cache-hit }}, packages=${{ steps.restore-packages.outputs.cache-hit }}, snapshot=${{ steps.restore-snapshot.outputs.cache-hit }}) ==="
+          fi
+
+      # ========================================================================
+      # PHASE 1: MAIN SNAPSHOT SEED (runs only on cache miss)
+      # ========================================================================
+      - name: "[Seed] Build runnable SDK layout (redist.csproj)"
+        if: steps.mode.outputs.run_mode == 'seed'
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          echo "$(($(date +%s) - 10))" > artifacts/.snapshot-epoch
+          echo "Recorded snapshot epoch: $(cat artifacts/.snapshot-epoch)"
+
+          export DOTNET_SYSTEM_NET_SECURITY_NOREVOCATIONCHECKBYDEFAULT="true"
+          # 1. Restore redist.csproj (also bootstraps repo-local .dotnet)
+          ./eng/common/build.sh --ci --restore --excludeCIBinarylog \
+            --projects "$GITHUB_WORKSPACE/src/Layout/redist/redist.csproj" \
+            -c "$BUILD_CONFIG" \
+            /p:SkipUsingCrossgen=true \
+            /p:SkipBuildingInstallers=true \
+            /p:SkipBuildingArchives=true \
+            /p:_ShouldPublishDotnetAot=false
+
+          # 2. Restore helper projects invoked via <MSBuild> in GenerateLayout.targets (not ProjectReferences)
+          for helper_proj in \
+            src/Layout/redist/tools/tool_fsc.csproj \
+            src/BlazorWasmSdk/Tool/Microsoft.NET.Sdk.BlazorWebAssembly.Tool.csproj \
+            src/StaticWebAssetsSdk/Tool/Microsoft.NET.Sdk.StaticWebAssets.Tool.csproj \
+            src/RazorSdk/Tool/Microsoft.NET.Sdk.Razor.Tool.csproj \
+            src/WebSdk/Worker/Tasks/Microsoft.NET.Sdk.Worker.Tasks.csproj \
+            src/WebSdk/Web/Tasks/Microsoft.NET.Sdk.Web.Tasks.csproj \
+            src/WebSdk/ProjectSystem/Tasks/Microsoft.NET.Sdk.Web.ProjectSystem.Tasks.csproj \
+            src/WebSdk/Publish/Tasks/Microsoft.NET.Sdk.Publish.Tasks.csproj; do
+            ./.dotnet/dotnet restore "$GITHUB_WORKSPACE/$helper_proj" \
+              /p:Configuration="$BUILD_CONFIG" \
+              /p:ContinuousIntegrationBuild=true \
+              -v minimal
+          done
+
+          # 3. Build redist.csproj -> produces runnable SDK at artifacts/bin/redist/Debug/dotnet
+          ./eng/common/build.sh --ci --build --excludeCIBinarylog \
+            --projects "$GITHUB_WORKSPACE/src/Layout/redist/redist.csproj" \
+            -c "$BUILD_CONFIG" \
+            /p:SkipUsingCrossgen=true \
+            /p:SkipBuildingInstallers=true \
+            /p:SkipBuildingArchives=true \
+            /p:_ShouldPublishDotnetAot=false \
+            /tlp:summary /graph
+
+      - name: "[Seed] Pre-build targeted CLI test projects"
+        if: steps.mode.outputs.run_mode == 'seed'
+        run: |
+          set -euo pipefail
+          ./.dotnet/dotnet build "$GITHUB_WORKSPACE/test/dotnet.Tests/dotnet.Tests.csproj" \
+            -c "$BUILD_CONFIG" \
+            /p:ContinuousIntegrationBuild=true \
+            -v minimal
+
+          ./.dotnet/dotnet build "$GITHUB_WORKSPACE/test/Microsoft.DotNet.Cli.Utils.Tests/Microsoft.DotNet.Cli.Utils.Tests.csproj" \
+            -c "$BUILD_CONFIG" \
+            /p:ContinuousIntegrationBuild=true \
+            -v minimal
+
+      - name: "[Seed] Measure disk usage and prune snapshot bloat"
+        if: steps.mode.outputs.run_mode == 'seed'
+        run: |
+          set -euo pipefail
+          echo "=== Disk usage BEFORE pruning ==="
+          du -sh .dotnet .packages artifacts artifacts/bin artifacts/obj artifacts/bin/redist/"$BUILD_CONFIG"/* 2>/dev/null || true
+          echo "--- Top 20 .packages ---"
+          du -sh .packages/* 2>/dev/null | sort -hr | head -n 20 || true
+          echo "--- Top 20 artifacts/bin ---"
+          du -sh artifacts/bin/* 2>/dev/null | sort -hr | head -n 20 || true
+          echo "--- Top 20 artifacts/obj ---"
+          du -sh artifacts/obj/* 2>/dev/null | sort -hr | head -n 20 || true
+
+          python3 - <<'PY'
+          import glob, json, os, shutil
+
+          redist_globs = [
+              "artifacts/obj/redist/**/project.assets.json",
+              "artifacts/obj/tool_*/**/project.assets.json",
+              "artifacts/obj/manifest-packages/**/project.assets.json",
+              "artifacts/obj/Microsoft.DotNet.Common.*/**/project.assets.json",
+              "artifacts/obj/Microsoft.DotNet.Web.*/**/project.assets.json",
+              "artifacts/obj/Microsoft.DotNet.Test.*/**/project.assets.json",
+          ]
+          redist_assets = set()
+          for g in redist_globs:
+              for p in glob.glob(g, recursive=True):
+                  redist_assets.add(os.path.normpath(p))
+
+          def extract_pkg_ids(path):
+              ids = set()
+              try:
+                  with open(path, "r", encoding="utf-8") as f:
+                      data = json.load(f)
+                  for lib_key, lib_val in data.get("libraries", {}).items():
+                      if lib_val.get("type") == "package":
+                          ids.add(lib_key.split("/", 1)[0].lower())
+              except Exception as e:
+                  print(f"WARN reading {path}: {e}")
+              return ids
+
+          keep_pkgs = set()
+          with open("global.json", "r", encoding="utf-8") as f:
+              gj = json.load(f)
+          for sdk_name in gj.get("msbuild-sdks", {}):
+              keep_pkgs.add(sdk_name.lower())
+
+          redist_pkgs = set()
+          for p in glob.glob("artifacts/obj/**/project.assets.json", recursive=True):
+              np = os.path.normpath(p)
+              pkgs = extract_pkg_ids(np)
+              if np in redist_assets:
+                  redist_pkgs |= pkgs
+              else:
+                  keep_pkgs |= pkgs
+
+          prune_pkgs = sorted(redist_pkgs - keep_pkgs)
+          removed_bytes = 0
+          removed_count = 0
+          for pkg_id in prune_pkgs:
+              pkg_dir = os.path.join(".packages", pkg_id)
+              if os.path.isdir(pkg_dir):
+                  size = 0
+                  for root, _, files in os.walk(pkg_dir):
+                      for fn in files:
+                          fp = os.path.join(root, fn)
+                          if not os.path.islink(fp):
+                              try:
+                                  size += os.path.getsize(fp)
+                              except OSError:
+                                  pass
+                  shutil.rmtree(pkg_dir, ignore_errors=True)
+                  removed_bytes += size
+                  removed_count += 1
+
+          print(f"Pruned {removed_count} redist-only packages ({removed_bytes / (1024*1024):.1f} MB)")
+          PY
+
+          # Remove compressed .nupkg/.snupkg duplicates inside .packages (extracted files remain for --no-restore builds)
+          find .packages -type f \( -name '*.nupkg' -o -name '*.snupkg' \) -delete
+
+          # Remove redundant redist staging/installer copies and downloads
+          rm -rf \
+            "artifacts/bin/redist/$BUILD_CONFIG/dotnet-installer" \
+            "artifacts/bin/redist/$BUILD_CONFIG"/net* \
+            "artifacts/obj/redist" \
+            artifacts/bin/tool_* artifacts/obj/tool_* \
+            artifacts/bin/manifest-packages artifacts/obj/manifest-packages \
+            artifacts/log artifacts/packages artifacts/SymStore artifacts/VSSetup artifacts/.dotnetup
+
+          # Clean artifacts/tmp except artifacts/tmp/testing/global.json
+          if [[ -f artifacts/tmp/testing/global.json ]]; then
+            cp artifacts/tmp/testing/global.json /tmp/testing-global.json
+            rm -rf artifacts/tmp
+            mkdir -p artifacts/tmp/testing
+            mv /tmp/testing-global.json artifacts/tmp/testing/global.json
+          fi
+
+          echo "=== Disk usage AFTER pruning ==="
+          du -sh .dotnet .packages artifacts artifacts/bin artifacts/obj artifacts/bin/redist/"$BUILD_CONFIG"/dotnet 2>/dev/null || true
+          echo "--- Top 15 remaining .packages ---"
+          du -sh .packages/* 2>/dev/null | sort -hr | head -n 15 || true
+          echo "--- Top 15 remaining artifacts/bin ---"
+          du -sh artifacts/bin/* 2>/dev/null | sort -hr | head -n 15 || true
+          echo "--- Top 15 remaining artifacts/obj ---"
+          du -sh artifacts/obj/* 2>/dev/null | sort -hr | head -n 15 || true
+
+      - name: "[Seed] Verify pruned snapshot works offline (--no-restore + test)"
+        if: steps.mode.outputs.run_mode == 'seed'
+        run: |
+          set -euo pipefail
+          ./.dotnet/dotnet build "$GITHUB_WORKSPACE/src/Cli/dotnet/dotnet.csproj" \
+            --no-restore --no-dependencies \
+            -c "$BUILD_CONFIG" \
+            /p:ContinuousIntegrationBuild=true \
+            -v minimal
+
+          ./artifacts/bin/redist/"$BUILD_CONFIG"/dotnet/dotnet --info
+
+          ./.dotnet/dotnet exec "artifacts/bin/redist/$BUILD_CONFIG/dotnet.Tests.dll" \
+            --filter "FullyQualifiedName~GivenDotnetSdk"
+
+      - name: "[Seed] Save .dotnet toolchain cache"
+        if: steps.mode.outputs.run_mode == 'seed' && steps.restore-dotnet.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .dotnet
+          key: exp2-overlay-${{ env.CACHE_VER }}-dotnet-${{ runner.os }}-${{ hashFiles('global.json') }}
+
+      - name: "[Seed] Save pruned .packages cache"
+        if: steps.mode.outputs.run_mode == 'seed' && steps.restore-packages.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .packages
+          key: exp2-overlay-${{ env.CACHE_VER }}-packages-${{ runner.os }}-${{ hashFiles('global.json', 'Directory.Packages.props', 'eng/Versions.props', 'eng/Version.Details.props') }}
+
+      - name: "[Seed] Save main SDK snapshot cache"
+        if: steps.mode.outputs.run_mode == 'seed' && steps.restore-snapshot.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            artifacts/bin
+            artifacts/obj
+            artifacts/tmp/testing/global.json
+            artifacts/.snapshot-epoch
+          key: exp2-overlay-${{ env.CACHE_VER }}-snapshot-${{ runner.os }}-${{ hashFiles('global.json', 'Directory.Packages.props', 'eng/Versions.props', 'eng/Version.Details.props', 'src/Layout/redist/redist.csproj') }}
+
+      # ========================================================================
+      # PHASE 2: PR DELTA OVERLAY (read-only cache mode; zero cache save!)
+      # ========================================================================
+      - name: "[Overlay] Detect modified projects and stabilize timestamps"
+        id: delta
+        if: steps.mode.outputs.run_mode == 'overlay'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess, xml.etree.ElementTree as ET
+
+          changed = subprocess.check_output(
+              ["git", "diff", "--name-only", "HEAD~1", "HEAD"],
+              text=True
+          ).splitlines()
+          changed = [c.strip() for c in changed if c.strip()]
+          print("Changed files vs HEAD~1:")
+          for c in changed:
+              print(f"  - {c}")
+
+          # Rewind unmodified source files under src/ and test/ to snapshot epoch
+          # so MSBuild skips up-to-date targets like GenerateResxSource on unmodified inputs.
+          epoch_file = "artifacts/.snapshot-epoch"
+          if os.path.isfile(epoch_file):
+              epoch = int(open(epoch_file).read().strip())
+              changed_set = set(os.path.normpath(c) for c in changed)
+              touched = 0
+              for root_dir in ("src", "test"):
+                  for r, _, files in os.walk(root_dir):
+                      for fn in files:
+                          fp = os.path.normpath(os.path.join(r, fn))
+                          if fp not in changed_set:
+                              try:
+                                  os.utime(fp, (epoch, epoch))
+                                  touched += 1
+                              except OSError:
+                                  pass
+              print(f"Stabilized mtime on {touched} unmodified files to epoch {epoch}")
+
+          def find_owning_csproj(rel_path):
+              if rel_path.startswith((".github/", "docs/", "documentation/")) or rel_path.endswith(".md"):
+                  return []
+              if rel_path.endswith(".csproj") and os.path.isfile(rel_path):
+                  return [rel_path]
+              cur = os.path.dirname(rel_path)
+              while cur:
+                  csprojs = [
+                      os.path.join(cur, fn)
+                      for fn in os.listdir(cur)
+                      if fn.endswith(".csproj")
+                  ] if os.path.isdir(cur) else []
+                  if csprojs:
+                      return sorted(csprojs)
+                  parent = os.path.dirname(cur)
+                  if parent == cur:
+                      break
+                  cur = parent
+              return []
+
+          modified_projects = set()
+          modified_test_classes = set()
+          for c in changed:
+              for proj in find_owning_csproj(c):
+                  modified_projects.add(proj.replace("\\", "/"))
+              if c.startswith("test/") and c.endswith(".cs") and os.path.isfile(c):
+                  text = open(c, "r", encoding="utf-8", errors="ignore").read()
+                  for m in re.finditer(r"\[TestClass\][\s\S]{0,200}?class\s+([A-Za-z_][A-Za-z0-9_]*)", text):
+                      modified_test_classes.add(m.group(1))
+
+          # If a CLI library under src/Cli/ was modified, check whether dotnet.csproj directly references it
+          # so compile-time contracts are verified as well.
+          def parse_project_refs(csproj_path):
+              refs = set()
+              try:
+                  tree = ET.parse(csproj_path)
+                  proj_dir = os.path.dirname(csproj_path)
+                  for elem in tree.iter():
+                      if elem.tag.endswith("ProjectReference") and "Include" in elem.attrib:
+                          inc = elem.attrib["Include"].replace("\\", "/")
+                          if "$" not in inc:
+                              resolved = os.path.normpath(os.path.join(proj_dir, inc)).replace("\\", "/")
+                              refs.add(resolved)
+              except Exception:
+                  pass
+              return refs
+
+          dotnet_csproj = "src/Cli/dotnet/dotnet.csproj"
+          if dotnet_csproj not in modified_projects:
+              dotnet_refs = parse_project_refs(dotnet_csproj)
+              if modified_projects & dotnet_refs:
+                  print(f"Adding direct dependent {dotnet_csproj} because a referenced project changed")
+                  modified_projects.add(dotnet_csproj)
+
+          # Topological sort: src/ projects before test/ projects, dependencies before dependents
+          proj_refs = {p: (parse_project_refs(p) & modified_projects) for p in modified_projects}
+          ordered = []
+          visited = set()
+
+          def visit(p):
+              if p in visited:
+                  return
+              visited.add(p)
+              for dep in sorted(proj_refs.get(p, ())):
+                  visit(dep)
+              ordered.append(p)
+
+          for p in sorted(modified_projects, key=lambda x: (0 if x.startswith("src/") else 1, x)):
+              visit(p)
+
+          print("Build order:")
+          for p in ordered:
+              print(f"  - {p}")
+
+          shipping = [p for p in ordered if p.startswith("src/")]
+          tests = [p for p in ordered if p.startswith("test/")]
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"build_projects={' '.join(ordered)}\n")
+              out.write(f"shipping_projects={' '.join(shipping)}\n")
+              out.write(f"test_projects={' '.join(tests)}\n")
+              out.write(f"test_classes={' '.join(sorted(modified_test_classes))}\n")
+          PY
+
+      - name: "[Overlay] Build ONLY modified projects (--no-restore --no-dependencies)"
+        if: steps.mode.outputs.run_mode == 'overlay'
+        env:
+          BUILD_PROJECTS: ${{ steps.delta.outputs.build_projects }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$BUILD_PROJECTS" ]]; then
+            echo "No modified .csproj projects detected."
+            exit 0
+          fi
+
+          SDK_TFM=$(basename "$(ls -d "artifacts/bin/dotnet/$BUILD_CONFIG"/net* | sort -V | tail -n 1)")
+          echo "Detected SdkTargetFramework: $SDK_TFM"
+
+          for proj in $BUILD_PROJECTS; do
+            echo "=== Building delta project: $proj ==="
+            EXTRA_ARGS=()
+            if grep -q '<TargetFrameworks>' "$proj"; then
+              EXTRA_ARGS+=(-f "$SDK_TFM")
+            fi
+            ./.dotnet/dotnet build "$GITHUB_WORKSPACE/$proj" \
+              --no-restore \
+              --no-dependencies \
+              -c "$BUILD_CONFIG" \
+              "${EXTRA_ARGS[@]}" \
+              /p:ContinuousIntegrationBuild=true \
+              -v minimal
+          done
+
+      - name: "[Overlay] Patch built DLLs onto cached redist SDK layout"
+        if: steps.mode.outputs.run_mode == 'overlay'
+        env:
+          SHIPPING_PROJECTS: ${{ steps.delta.outputs.shipping_projects }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SHIPPING_PROJECTS" ]]; then
+            echo "No modified shipping projects to overlay."
+            exit 0
+          fi
+
+          python3 - <<'PY'
+          import glob, hashlib, os, shutil, sys, xml.etree.ElementTree as ET
+
+          config = os.environ["BUILD_CONFIG"]
+          shipping_projects = os.environ["SHIPPING_PROJECTS"].split()
+
+          sdk_dirs = sorted(glob.glob(f"artifacts/bin/redist/{config}/dotnet/sdk/*/"))
+          if not sdk_dirs:
+              sys.exit(f"ERROR: Could not find SDK directory under artifacts/bin/redist/{config}/dotnet/sdk/")
+          sdk_dir = sdk_dirs[-1]
+          testhost_dir = f"artifacts/bin/redist/{config}"
+          print(f"Target SDK layout directory: {sdk_dir}")
+
+          def sha256(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()[:16]
+
+          def get_assembly_name(csproj_path):
+              default_name = os.path.splitext(os.path.basename(csproj_path))[0]
+              try:
+                  tree = ET.parse(csproj_path)
+                  for elem in tree.iter():
+                      if elem.tag.endswith("AssemblyName") and elem.text and "$" not in elem.text:
+                          return elem.text.strip()
+              except Exception:
+                  pass
+              return default_name
+
+          overlaid = 0
+          for proj in shipping_projects:
+              proj_name = os.path.splitext(os.path.basename(proj))[0]
+              asm_name = get_assembly_name(proj)
+
+              # Locate built output directory under artifacts/bin/<proj_name>/<config>/net*
+              tfm_dirs = sorted(glob.glob(f"artifacts/bin/{proj_name}/{config}/net*"))
+              if not tfm_dirs:
+                  sys.exit(f"ERROR: No output directory found for {proj} under artifacts/bin/{proj_name}/{config}/net*")
+              out_dir = tfm_dirs[-1]
+
+              src_dll = os.path.join(out_dir, f"{asm_name}.dll")
+              if not os.path.isfile(src_dll):
+                  sys.exit(f"ERROR: Built DLL not found at {src_dll}")
+
+              dst_dll = os.path.join(sdk_dir, f"{asm_name}.dll")
+              if not os.path.isfile(dst_dll):
+                  sys.exit(f"ERROR: {asm_name}.dll is not already present in {sdk_dir}; new assemblies require a full redist build.")
+
+              before_hash = sha256(dst_dll)
+              shutil.copy2(src_dll, dst_dll)
+              after_hash = sha256(dst_dll)
+              print(f"Overlaid {asm_name}.dll -> {dst_dll} (sha256: {before_hash} -> {after_hash})")
+              overlaid += 1
+
+              # Copy matching PDB if present
+              src_pdb = os.path.join(out_dir, f"{asm_name}.pdb")
+              if os.path.isfile(src_pdb) and os.path.isfile(os.path.join(sdk_dir, f"{asm_name}.pdb")):
+                  shutil.copy2(src_pdb, os.path.join(sdk_dir, f"{asm_name}.pdb"))
+
+              # Copy satellite resource DLLs if present
+              for sat in glob.glob(os.path.join(out_dir, "*", f"{asm_name}.resources.dll")):
+                  lang = os.path.basename(os.path.dirname(sat))
+                  dst_sat = os.path.join(sdk_dir, lang, f"{asm_name}.resources.dll")
+                  if os.path.isdir(os.path.dirname(dst_sat)):
+                      shutil.copy2(sat, dst_sat)
+
+              # Also sync into artifacts/bin/redist/<config>/ if present (for in-proc dotnet.Tests)
+              testhost_dll = os.path.join(testhost_dir, f"{asm_name}.dll")
+              if os.path.isfile(testhost_dll):
+                  shutil.copy2(src_dll, testhost_dll)
+                  print(f"Synced   {asm_name}.dll -> {testhost_dll}")
+
+          print(f"Successfully overlaid {overlaid} shipping assembly(ies).")
+          PY
+
+      - name: "[Overlay] Verify patched SDK CLI and build sample app"
+        if: steps.mode.outputs.run_mode == 'overlay'
+        run: |
+          set -euo pipefail
+          PATCHED_DOTNET="$GITHUB_WORKSPACE/artifacts/bin/redist/$BUILD_CONFIG/dotnet/dotnet"
+          echo "=== Verifying patched SDK: $PATCHED_DOTNET ==="
+          "$PATCHED_DOTNET" --version
+          "$PATCHED_DOTNET" --info
+
+          # Build and run a fresh console app end-to-end with the patched SDK
+          SMOKE_DIR="/tmp/exp2-smoke-app"
+          rm -rf "$SMOKE_DIR" /tmp/exp2-cli-home /tmp/exp2-smoke-pkgs
+          mkdir -p "$SMOKE_DIR" /tmp/exp2-cli-home /tmp/exp2-smoke-pkgs
+          (
+            cd "$SMOKE_DIR"
+            DOTNET_ROOT="$GITHUB_WORKSPACE/artifacts/bin/redist/$BUILD_CONFIG/dotnet" \
+            DOTNET_CLI_HOME="/tmp/exp2-cli-home" \
+            DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0 \
+            NUGET_PACKAGES="/tmp/exp2-smoke-pkgs" \
+            "$PATCHED_DOTNET" new console --no-restore
+            DOTNET_ROOT="$GITHUB_WORKSPACE/artifacts/bin/redist/$BUILD_CONFIG/dotnet" \
+            DOTNET_CLI_HOME="/tmp/exp2-cli-home" \
+            DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0 \
+            NUGET_PACKAGES="/tmp/exp2-smoke-pkgs" \
+            "$PATCHED_DOTNET" run
+          )
+
+      - name: "[Overlay] Run targeted verification tests against patched SDK"
+        if: steps.mode.outputs.run_mode == 'overlay'
+        env:
+          TEST_CLASSES: ${{ steps.delta.outputs.test_classes }}
+          TEST_PROJECTS: ${{ steps.delta.outputs.test_projects }}
+        run: |
+          set -euo pipefail
+          FILTER="FullyQualifiedName~GivenDotnetSdk"
+          if [[ -n "$TEST_CLASSES" ]]; then
+            FILTER=""
+            for cls in $TEST_CLASSES; do
+              if [[ -n "$FILTER" ]]; then
+                FILTER="${FILTER}|FullyQualifiedName~${cls}"
+              else
+                FILTER="FullyQualifiedName~${cls}"
+              fi
+            done
+          fi
+          echo "Running dotnet.Tests with filter: $FILTER"
+          ./.dotnet/dotnet exec "artifacts/bin/redist/$BUILD_CONFIG/dotnet.Tests.dll" \
+            --filter "$FILTER"
+
+          if [[ "$TEST_PROJECTS" == *"Microsoft.DotNet.Cli.Utils.Tests"* ]]; then
+            UTIL_TEST_DLL=$(ls "artifacts/bin/Microsoft.DotNet.Cli.Utils.Tests/$BUILD_CONFIG"/net*/Microsoft.DotNet.Cli.Utils.Tests.dll | head -n 1)
+            echo "Running Microsoft.DotNet.Cli.Utils.Tests: $UTIL_TEST_DLL"
+            ./.dotnet/dotnet exec "$UTIL_TEST_DLL" --filter "$FILTER"
+          fi
