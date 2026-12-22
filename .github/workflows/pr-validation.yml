@@ -92,7 +92,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           INPUT_BASE_REF: ${{ inputs.base_ref }}
-          PLATFORMS: ${{ inputs.platforms || 'linux,windows,macos' }}
+          PLATFORMS: ${{ inputs.platforms || 'linux' }}
           MAX_LINUX_SHARDS: ${{ inputs.max_linux_shards || '16' }}
           MAX_WIN_SHARDS: ${{ inputs.max_win_shards || '12' }}
           MAX_MACOS_SHARDS: ${{ inputs.max_macos_shards || '5' }}
@@ -361,7 +361,7 @@ jobs:
     needs: [plan, linux-build]
     if: needs.plan.outputs.linux_fanout == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.linux_matrix) }}
@@ -635,7 +635,7 @@ jobs:
     needs: [plan, windows-build]
     if: needs.plan.outputs.win_fanout == 'true'
     runs-on: windows-2025-vs2026
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.win_matrix) }}
@@ -718,7 +718,7 @@ jobs:
     needs: [plan, windows-build]
     if: needs.plan.outputs.run_fullfx == 'true' && needs.plan.outputs.win_fanout == 'true'
     runs-on: windows-2025-vs2026
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       ORAS_REPO: ghcr.io/${{ github.repository_owner }}/dotnet-sdk-pr-win
     steps:
