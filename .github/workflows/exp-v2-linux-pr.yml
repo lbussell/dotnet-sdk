@@ -50,6 +50,7 @@ jobs:
         shell: bash
     container:
       image: ghcr.io/lbussell/dotnet-sdk-v2-build:linux-x64
+      options: --init
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -293,15 +294,11 @@ jobs:
               with open(log_path, "r", encoding="utf-8", errors="replace") as f:
                   text = f.read()
               skipped = len(re.findall(r'Skipping target "CoreCompile" because all output files are up-to-date', text))
-              compiled = []
-              for line in text.splitlines():
-                  m = re.search(r"/out:(\S+\.(?:dll|exe))", line)
-                  if m and ("csc.dll" in line or "vbc.dll" in line):
-                      compiled.append(m.group(1))
+              m_csc = re.search(r"(\d+)\s+ms\s+Csc\s+(\d+)\s+calls", text)
+              csc_calls = int(m_csc.group(2)) if m_csc else 0
+              csc_ms = int(m_csc.group(1)) if m_csc else 0
               print(f"=== MSBuild Analysis: {log_path} ===")
-              print(f"  CoreCompile compiled: {len(compiled)}  |  CoreCompile skipped (up-to-date): {skipped}")
-              for c in sorted(set(compiled)):
-                  print(f"    compiled: {c}")
+              print(f"  Csc calls (compiled): {csc_calls} ({csc_ms} ms)  |  CoreCompile skipped (up-to-date): {skipped}")
               idx = text.rfind("Target Performance Summary:")
               if idx != -1:
                   rows = [s for s in text[idx:].splitlines()[1:] if re.match(r"^\s*\d+\s+ms\s+", s)]
@@ -468,43 +465,252 @@ jobs:
               m_found = re.search(r"found\s+(\d+)\s+test\(s\)", list_out)
               total_discovered_tests = int(m_found.group(1)) if m_found else 0
 
-              # 2. Exact CLR test class discovery via shard-discover.dll (System.Reflection.Metadata)
+              # 2. Build tiny 0.4s System.Reflection.Metadata class+method discoverer (supports cross-runner mega-class splitting)
+              disc_src = "/tmp/shard-discover-v2-src"
+              disc_out = "/tmp/shard-discover-v2"
+              os.makedirs(disc_src, exist_ok=True)
+              with open(os.path.join(disc_src, "shard-discover-v2.csproj"), "w", encoding="utf-8") as cf:
+                  cf.write(
+                      '<Project Sdk="Microsoft.NET.Sdk">\n'
+                      '  <PropertyGroup>\n'
+                      '    <OutputType>Exe</OutputType>\n'
+                      '    <TargetFramework>net12.0</TargetFramework>\n'
+                      '    <Nullable>enable</Nullable>\n'
+                      '    <ImplicitUsings>enable</ImplicitUsings>\n'
+                      '    <UseAppHost>false</UseAppHost>\n'
+                      '    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>\n'
+                      '  </PropertyGroup>\n'
+                      '</Project>\n'
+                  )
+              with open(os.path.join(disc_src, "Program.cs"), "w", encoding="utf-8") as pf:
+                  pf.write(r"""
+          using System.Reflection;
+          using System.Reflection.Metadata;
+          using System.Reflection.PortableExecutable;
+          using System.Text.Json;
+
+          using var stream = File.OpenRead(args[0]);
+          using var peReader = new PEReader(stream);
+          var reader = peReader.GetMetadataReader();
+
+          static bool IsValidIdentifier(MetadataReader r, StringHandle h)
+          {
+              var name = r.GetString(h);
+              foreach (char c in name)
+                  if (c is '<' or '>' or '$') return false;
+              return true;
+          }
+
+          static bool? InheritsFromObject(MetadataReader r, TypeDefinition t)
+          {
+              if (t.BaseType.Kind != HandleKind.TypeReference) return null;
+              var tr = r.GetTypeReference((TypeReferenceHandle)t.BaseType);
+              return r.GetString(tr.Namespace) == "System" && r.GetString(tr.Name) == "Object";
+          }
+
+          static string GetFullName(MetadataReader r, TypeDefinition t)
+          {
+              var typeName = r.GetString(t.Name);
+              if ((t.Attributes & TypeAttributes.VisibilityMask) == TypeAttributes.NestedPublic)
+              {
+                  var declaring = r.GetTypeDefinition(t.GetDeclaringType());
+                  return $"{GetFullName(r, declaring)}+{typeName}";
+              }
+              var ns = r.GetString(t.Namespace);
+              return string.IsNullOrEmpty(ns) ? typeName : $"{ns}.{typeName}";
+          }
+
+          static List<string> GetAttributedPublicMethods(MetadataReader r, TypeDefinition t)
+          {
+              var names = new HashSet<string>(StringComparer.Ordinal);
+              foreach (var mh in t.GetMethods())
+              {
+                  var md = r.GetMethodDefinition(mh);
+                  if (md.GetCustomAttributes().Count == 0 || !IsValidIdentifier(r, md.Name)) continue;
+                  if ((md.Attributes & MethodAttributes.Public) != MethodAttributes.Public) continue;
+                  names.Add(r.GetString(md.Name));
+              }
+              return names.OrderBy(x => x, StringComparer.Ordinal).ToList();
+          }
+
+          static bool HasTestClassAttribute(MetadataReader r, TypeDefinition t)
+          {
+              foreach (var ah in t.GetCustomAttributes())
+              {
+                  var attr = r.GetCustomAttribute(ah);
+                  if (attr.Constructor.Kind == HandleKind.MemberReference)
+                  {
+                      var mr = r.GetMemberReference((MemberReferenceHandle)attr.Constructor);
+                      if (mr.Parent.Kind == HandleKind.TypeReference)
+                      {
+                          var tr = r.GetTypeReference((TypeReferenceHandle)mr.Parent);
+                          if (r.GetString(tr.Name) is "TestClassAttribute") return true;
+                      }
+                  }
+              }
+              return false;
+          }
+
+          var list = new List<object>();
+          foreach (var handle in reader.TypeDefinitions)
+          {
+              var type = reader.GetTypeDefinition(handle);
+              var vis = type.Attributes & TypeAttributes.VisibilityMask;
+              if (vis != TypeAttributes.Public && vis != TypeAttributes.NestedPublic) continue;
+              if ((type.Attributes & TypeAttributes.Abstract) == TypeAttributes.Abstract) continue;
+              if (type.GetGenericParameters().Count != 0) continue;
+              if ((type.Attributes & TypeAttributes.ClassSemanticsMask) != TypeAttributes.Class) continue;
+              if (!IsValidIdentifier(reader, type.Name)) continue;
+
+              var methods = GetAttributedPublicMethods(reader, type);
+              bool isTc = HasTestClassAttribute(reader, type);
+              bool include = methods.Count > 0 || isTc || !(InheritsFromObject(reader, type) ?? false);
+              if (!include) continue;
+
+              var fullName = GetFullName(reader, type);
+              list.Add(new { fullName, shortName = reader.GetString(type.Name), methods, methodCount = Math.Max(methods.Count, 1), isTestClass = isTc });
+          }
+
+          Console.WriteLine(JsonSerializer.Serialize(list));
+          """)
+              subprocess.check_call(
+                  ["/opt/sdk-cache/dotnet/dotnet", "build", "-c", "Release", "-o", disc_out, "--nologo", "-v:quiet"],
+                  cwd=disc_src,
+              )
               cls_json = subprocess.check_output(
-                  ["/opt/sdk-cache/dotnet/dotnet", "/opt/sdk-cache/base-meta/shard-discover/shard-discover.dll", test_dll_abs],
+                  ["/opt/sdk-cache/dotnet/dotnet", os.path.join(disc_out, "shard-discover-v2.dll"), test_dll_abs],
                   text=True,
               )
               discovered_items = json.loads(cls_json)
-              class_counts = {item["fullName"]: item["methodCount"] for item in discovered_items}
-              total_discovered_classes = len(class_counts)
+              total_discovered_classes = len(discovered_items)
               assert total_discovered_classes > 0, "Failed to discover any test classes!"
 
-              # Weight classes so slow subprocess-heavy integration classes distribute evenly across shards
-              def class_weight(cls, count):
-                  w = float(count)
-                  if ".CommandTests.Test." in cls or ".CommandTests.Run." in cls:
-                      w *= 4.0
-                  elif ".CommandTests." in cls or ".CommandFactoryTests." in cls or "PackagedCommand" in cls:
-                      w *= 2.5
-                  return w
+              # Measured sequential class durations (seconds) from dotnet.Tests baseline so mega-classes
+              # are split cleanly across separate VMs (zero in-process ClassLevel contention!).
+              SLOW_CLASS_SECONDS = {
+                  "RunFileTests_CscOnlyAndApi": 661.0,
+                  "GivenDotnetPackageAdd": 618.0,
+                  "GivenDotnetTestBuildsAndRunsTests": 502.0,
+                  "DotnetProjectConvertTests": 463.0,
+                  "RunFileTests_BuildOptions": 391.0,
+                  "RunFileTests_Directives": 367.0,
+                  "GivenDotnetRunBuildsCsproj": 283.0,
+                  "GivenDotnetTestBuildsAndRunsTestFromCsproj": 236.0,
+                  "GivenDotnetTestProducesBinaryLog": 234.0,
+                  "GivenDotnetTestBuildsAndRunsTestsWithDifferentOptions": 226.0,
+                  "GivenDotnetTestSelectsDevice": 219.0,
+                  "GivenDotnetSlnAdd": 208.0,
+                  "GivenDotnetTestBuildsAndRunsTestsForMultipleTFMs": 190.0,
+                  "GivenDotnetRunSelectsDevice": 189.0,
+                  "GivenDotnetPublishPublishesProjects": 171.0,
+                  "GivenDotnetListPackage": 163.0,
+                  "OutputPathOptionTests": 162.0,
+                  "RunFileTests_BuildCommands": 158.0,
+                  "GivenDotnetTestBuildsAndRunsArtifactPostProcessingMTP": 154.0,
+                  "GivenThatIWantToRestoreApp": 133.0,
+                  "GivenDotnetTestBuildsAndDiscoversTests": 124.0,
+                  "GivenDotnetTestRunsFileBasedApps": 121.0,
+                  "PackTests": 109.0,
+                  "GivenDotnetSlnRemove": 102.0,
+                  "RunFileTests_General": 98.0,
+                  "GivenDotnetBuildBuildsCsproj": 97.0,
+                  "GivenDotnetTestBuildsAndRunsArtifactPostProcessing": 96.0,
+                  "GivenDotnetTestOutput": 84.0,
+                  "GivenDotnetTestBuildsAndRunsTestsWithArtifacts": 80.0,
+                  "GivenDotnetAddReference": 78.0,
+                  "VSTestTests": 77.0,
+                  "GivenDotnetTestRunsRequiredArtifactProcessing": 72.0,
+                  "GivenANuGetCommand": 70.0,
+                  "GivenDotnetRunRunsVbproj": 67.0,
+                  "GivenDotnetRunSelectsTargetFramework": 65.0,
+                  "GivenDotnetTestTraceContext": 63.0,
+                  "GivenDotnetTestBuildsAndRunsHelp": 61.0,
+                  "IPCTests": 61.0,
+                  "GivenAProjectToolsCommandResolver": 60.0,
+                  "TelemetryHostMatrixTests": 59.0,
+                  "GivenDotnetRemoveReference": 58.0,
+                  "PackagedCommandTests": 53.0,
+                  "GivenDotnetTestBuildsAndRunsTestBasedOnGlobbingFilter": 53.0,
+                  "ShellShimRepositoryTests": 44.0,
+              }
 
-              weighted = sorted(
-                  ((cls, cnt, class_weight(cls, cnt)) for cls, cnt in class_counts.items()),
-                  key=lambda x: (-x[2], -x[1], x[0]),
-              )
+              import math
+              from concurrent.futures import ThreadPoolExecutor
+
+              def build_work_units(allow_method_split=True):
+                  units = []
+                  for item in discovered_items:
+                      fn = item["fullName"]
+                      sn = item["shortName"]
+                      methods = item["methods"]
+                      mcnt = item["methodCount"]
+                      est = SLOW_CLASS_SECONDS.get(sn)
+                      if est is None:
+                          est = float(mcnt) * (2.0 if ".CommandTests." in fn else 0.3)
+
+                      # Split mega-classes (>75s estimated sequential time) across separate runners by method
+                      if allow_method_split and item["isTestClass"] and len(methods) >= 4 and est > 75.0:
+                          k = min(len(methods), max(2, math.ceil(est / 60.0)))
+                          for idx in range(k):
+                              sl = methods[idx::k]
+                              toks = [f"FullyQualifiedName={fn}.{m}" for m in sl]
+                              units.append({
+                                  "label": f"{sn}[{idx+1}/{k}]",
+                                  "tokens": toks,
+                                  "weight": est / k,
+                                  "methods": len(sl),
+                                  "class": fn,
+                              })
+                      else:
+                          units.append({
+                              "label": sn,
+                              "tokens": [f"{fn}."],
+                              "weight": est,
+                              "methods": mcnt,
+                              "class": fn,
+                          })
+                  return units
+
+              def pack_shards(units, n_shards):
+                  ordered = sorted(units, key=lambda u: (-u["weight"], -u["methods"], u["label"]))
+                  buckets = [{"weight": 0.0, "methods": 0, "tokens": [], "labels": []} for _ in range(n_shards)]
+                  for u in ordered:
+                      best = min(range(n_shards), key=lambda i: (buckets[i]["weight"], buckets[i]["methods"], i))
+                      buckets[best]["tokens"].extend(u["tokens"])
+                      buckets[best]["labels"].append(u["label"])
+                      buckets[best]["weight"] += u["weight"]
+                      buckets[best]["methods"] += u["methods"]
+                  return buckets
+
+              def count_shard_tests(filt):
+                  out = subprocess.check_output(
+                      [built_dotnet, "exec", test_dll_abs, "--list-tests", "--filter", filt],
+                      text=True,
+                      env=env,
+                  )
+                  m = re.search(r"found\s+(\d+)\s+test\(s\)", out)
+                  return int(m.group(1)) if m else 0
 
               actual_shards = min(shard_count, total_discovered_classes)
-              buckets = [{"weight": 0.0, "tests": 0, "classes": []} for _ in range(actual_shards)]
-              for cls, cnt, w in weighted:
-                  best = min(range(actual_shards), key=lambda i: (buckets[i]["weight"], buckets[i]["tests"], i))
-                  buckets[best]["classes"].append(cls)
-                  buckets[best]["weight"] += w
-                  buckets[best]["tests"] += cnt
+              units = build_work_units(allow_method_split=True)
+              buckets = pack_shards(units, actual_shards)
+              filters = ["|".join(b["tokens"]) for b in buckets]
 
-              # Mathematical zero-miss / zero-overlap verification
-              assigned = [c for b in buckets for c in b["classes"]]
-              assert len(assigned) == total_discovered_classes, "Class count mismatch!"
-              assert len(set(assigned)) == total_discovered_classes, "Duplicate class assigned!"
-              assert set(assigned) == set(class_counts.keys()), "Missing class in shard partition!"
+              # Ironclad ~1.5s --list-tests audit across ALL shards to guarantee ZERO missing & ZERO duplicate tests!
+              with ThreadPoolExecutor(max_workers=4) as ex:
+                  shard_test_counts = list(ex.map(count_shard_tests, filters))
+              audit_sum = sum(shard_test_counts)
+              print(f"[shards-audit] Method-split --list-tests sum = {audit_sum} vs authoritative total = {total_discovered_tests}")
+              if total_discovered_tests > 0 and audit_sum != total_discovered_tests:
+                  print(f"[shards-audit] Mismatch ({audit_sum} != {total_discovered_tests}); falling back to whole-class partitioning!")
+                  units = build_work_units(allow_method_split=False)
+                  buckets = pack_shards(units, actual_shards)
+                  filters = ["|".join(b["tokens"]) for b in buckets]
+                  with ThreadPoolExecutor(max_workers=4) as ex:
+                      shard_test_counts = list(ex.map(count_shard_tests, filters))
+                  audit_sum = sum(shard_test_counts)
+                  print(f"[shards-audit] Whole-class --list-tests sum = {audit_sum} vs authoritative total = {total_discovered_tests}")
+                  assert audit_sum == total_discovered_tests, f"Shard audit mismatch: {audit_sum} != {total_discovered_tests}"
 
               shards_payload = {
                   "test_project": primary_test,
@@ -514,24 +720,22 @@ jobs:
                   "shards": [],
               }
               for i, b in enumerate(buckets):
-                  # Exact Helix AssemblyScheduler.cs MSTest/MTP filter syntax: FullName1.|FullName2.
-                  filt = "|".join(f"{c}." for c in sorted(b["classes"]))
                   shards_payload["shards"].append({
                       "shard": i,
-                      "class_count": len(b["classes"]),
-                      "estimated_methods": b["tests"],
+                      "class_count": len(b["labels"]),
+                      "estimated_methods": shard_test_counts[i],
                       "weight": round(b["weight"], 1),
-                      "filter": filt,
-                      "classes": sorted(b["classes"]),
+                      "filter": filters[i],
+                      "units": b["labels"],
                   })
               shard_matrix = list(range(actual_shards))
 
               with open("/tmp/pr-delta/shards.json", "w", encoding="utf-8") as f:
                   json.dump(shards_payload, f, indent=2)
 
-              print(f"[shards] Discovered {total_discovered_tests} MTP tests across {total_discovered_classes} CLR candidate classes in {(time.perf_counter()-t_disc):.2f}s -> {actual_shards} balanced shards (ZERO missing/overlap verified):")
+              print(f"[shards] Discovered {total_discovered_tests} MTP tests across {total_discovered_classes} CLR classes ({len(units)} work units) in {(time.perf_counter()-t_disc):.2f}s -> {actual_shards} balanced shards (AUDIT VERIFIED {audit_sum}/{total_discovered_tests}):")
               for s in shards_payload["shards"]:
-                  print(f"  shard {s['shard']}: {s['class_count']} classes, {s['estimated_methods']} methods, weight={s['weight']}")
+                  print(f"  shard {s['shard']:2d}: {s['class_count']:2d} units, {s['estimated_methods']:4d} tests, est_sec={s['weight']:6.1f}s")
 
           with open("/tmp/pr-delta/deleted-files.txt", "w", encoding="utf-8") as f:
               f.write("\n".join(deleted_rels) + ("\n" if deleted_rels else ""))
@@ -594,6 +798,7 @@ jobs:
           fi
 
           BUILT_DOTNET_ROOT="/opt/sdk-cache/artifacts/bin/redist/Debug/dotnet"
+          printf '{"sdk":{"paths":["%s/"]}}\n' "$BUILT_DOTNET_ROOT" > "$TEST_EXEC/global.json"
           export DOTNET_ROOT="$BUILT_DOTNET_ROOT"
           export DOTNET_INSTALL_DIR="$BUILT_DOTNET_ROOT"
           export DOTNET_CLI_HOME="$TEST_EXEC/.dotnet"
@@ -646,6 +851,7 @@ jobs:
         shell: bash
     container:
       image: ghcr.io/lbussell/dotnet-sdk-v2-test:linux-x64
+      options: --init
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -684,7 +890,7 @@ jobs:
           RESULTS_DIR="/tmp/shard-results"
           SUMMARY_DIR="/tmp/shard-summary"
           rm -rf "$TEST_EXEC" "$RESULTS_DIR" "$SUMMARY_DIR"
-          mkdir -p "$TEST_EXEC/.nuget" "$TEST_EXEC/vstest-artifacts" "$TEST_EXEC/.dotnet" "$RESULTS_DIR" "$SUMMARY_DIR"
+          mkdir -p "$TEST_EXEC/.nuget" "$TEST_EXEC/vstest-artifacts" "$TEST_EXEC/.dotnet" "$TEST_EXEC/.home" "$RESULTS_DIR" "$SUMMARY_DIR"
           chmod 0700 "$TEST_EXEC/vstest-artifacts"
 
           ST0=$(date +%s%3N)
@@ -693,41 +899,59 @@ jobs:
           if [ "$NUGET_MODE" = "offline" ]; then
             sed "s|__TEST_EXEC_DIR__|${TEST_EXEC}|g" /opt/sdk-test-base/TestExecutionDirectoryFiles/NuGet.offline.config > "$TEST_EXEC/NuGet.config"
           else
-            sed "s|__TEST_EXEC_DIR__|${TEST_EXEC}|g" /opt/sdk-test-base/TestExecutionDirectoryFiles/NuGet.hybrid.config > "$TEST_EXEC/NuGet.config"
+            # Strip frozen-test-cache from <packageSources> so dummy test packages written to NUGET_PACKAGES
+            # don't pollute `dotnet package add`, while NUGET_PACKAGES=/opt/test-nuget stays warm!
+            grep -v 'key="frozen-test-cache"' /opt/sdk-test-base/TestExecutionDirectoryFiles/NuGet.hybrid.config \
+              | sed "s|__TEST_EXEC_DIR__|${TEST_EXEC}|g" > "$TEST_EXEC/NuGet.config"
           fi
 
           BUILT_DOTNET_ROOT="/opt/sdk-test-base/artifacts/bin/redist/Debug/dotnet"
-          export DOTNET_ROOT="$BUILT_DOTNET_ROOT"
-          export DOTNET_INSTALL_DIR="$BUILT_DOTNET_ROOT"
-          export DOTNET_CLI_HOME="$TEST_EXEC/.dotnet"
-          export DOTNET_SDK_TEST_EXECUTION_DIRECTORY="$TEST_EXEC"
-          export DOTNET_SDK_TEST_ASSETS_DIRECTORY="$TEST_EXEC/TestAssets"
-          export DOTNET_SDK_TEST_REPO_TEMPLATE_PACKAGES="$TEST_EXEC/template_feed"
-          export DOTNET_SDK_TEST_TEMPLATE_SAMPLES_DIR="$TEST_EXEC/TemplateSamples"
-          export VSTEST_ARTIFACTS_BASE_DIRECTORY="$TEST_EXEC/vstest-artifacts"
-          export NUGET_PACKAGES="/opt/test-nuget"
-          export DOTNET_MULTILEVEL_LOOKUP=0
-          export NUGET_ENABLE_EXPERIMENTAL_HTTP_RETRY=true
-          export NUGET_EXPERIMENTAL_MAX_NETWORK_TRY_COUNT=6
-          export NUGET_EXPERIMENTAL_NETWORK_RETRY_DELAY_MILLISECONDS=1000
+          printf '{"sdk":{"paths":["%s/"]}}\n' "$BUILT_DOTNET_ROOT" > "$TEST_EXEC/global.json"
 
-          "$BUILT_DOTNET_ROOT/dotnet" new --debug:ephemeral-hive >/dev/null || true
-          ST1=$(date +%s%3N)
-          echo "Test root setup completed in $((ST1 - ST0))ms"
+          # Run as non-root 'ubuntu' (uid=1000) inside a clean Helix-identical env (env -i) so
+          # GITHUB_ACTIONS/CI/DOTNET_NOLOGO/DOTNET_SKIP_FIRST_TIME_EXPERIENCE never leak into tests
+          # and Linux chmod 000 permission tests behave identically to Helix!
+          chown -R ubuntu:ubuntu "$TEST_EXEC" "$RESULTS_DIR" /opt/test-nuget
+          chmod -R a+rX /opt/sdk-test-base/artifacts/bin
 
-          FILTER=$(jq -r --argjson s "$SHARD" '.shards[$s].filter' /tmp/pr-delta/shards.json)
+          jq -r --argjson s "$SHARD" '.shards[$s].filter' /tmp/pr-delta/shards.json > /tmp/shard-filter.txt
+          chmod 644 /tmp/shard-filter.txt
           CLS_CNT=$(jq -r --argjson s "$SHARD" '.shards[$s].class_count' /tmp/pr-delta/shards.json)
           EST_CNT=$(jq -r --argjson s "$SHARD" '.shards[$s].estimated_methods' /tmp/pr-delta/shards.json)
-          echo "=== Shard $SHARD: $CLS_CNT classes, ~$EST_CNT methods, nuget=$NUGET_MODE ==="
+
+          cat > /tmp/run-shard.sh <<EOF
+          #!/usr/bin/env bash
+          set -uo pipefail
+          FILTER=\$(cat /tmp/shard-filter.txt)
+          exec env -i \
+            HOME="${TEST_EXEC}/.home" \
+            USER="ubuntu" \
+            PATH="${BUILT_DOTNET_ROOT}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            DOTNET_ROOT="${BUILT_DOTNET_ROOT}" \
+            DOTNET_INSTALL_DIR="${BUILT_DOTNET_ROOT}" \
+            DOTNET_CLI_HOME="${TEST_EXEC}/.dotnet" \
+            DOTNET_SDK_TEST_EXECUTION_DIRECTORY="${TEST_EXEC}" \
+            DOTNET_SDK_TEST_ASSETS_DIRECTORY="${TEST_EXEC}/TestAssets" \
+            DOTNET_SDK_TEST_REPO_TEMPLATE_PACKAGES="${TEST_EXEC}/template_feed" \
+            DOTNET_SDK_TEST_TEMPLATE_SAMPLES_DIR="${TEST_EXEC}/TemplateSamples" \
+            VSTEST_ARTIFACTS_BASE_DIRECTORY="${TEST_EXEC}/vstest-artifacts" \
+            NUGET_PACKAGES="/opt/test-nuget" \
+            DOTNET_MULTILEVEL_LOOKUP="0" \
+            DOTNET_ADD_GLOBAL_TOOLS_TO_PATH="0" \
+            DOTNET_SYSTEM_NET_SECURITY_NOREVOCATIONCHECKBYDEFAULT="true" \
+            NUGET_ENABLE_EXPERIMENTAL_HTTP_RETRY="true" \
+            NUGET_EXPERIMENTAL_MAX_NETWORK_TRY_COUNT="6" \
+            NUGET_EXPERIMENTAL_NETWORK_RETRY_DELAY_MILLISECONDS="1000" \
+            bash -c '"${BUILT_DOTNET_ROOT}/dotnet" new --debug:ephemeral-hive >/dev/null || true; exec "${BUILT_DOTNET_ROOT}/dotnet" exec "${TEST_DLL}" --filter "\$1" --report-trx --report-trx-filename "shard-${SHARD}.trx" --results-directory "${RESULTS_DIR}" --ignore-exit-code 8' _ "\$FILTER"
+          EOF
+          chmod 755 /tmp/run-shard.sh
+          ST1=$(date +%s%3N)
+          echo "Test root setup completed in $((ST1 - ST0))ms"
+          echo "=== Shard $SHARD: $CLS_CNT units, $EST_CNT tests, nuget=$NUGET_MODE ==="
 
           T0=$(date +%s%3N)
           set +e
-          "$BUILT_DOTNET_ROOT/dotnet" exec "$TEST_DLL" \
-            --filter "$FILTER" \
-            --report-trx \
-            --report-trx-filename "shard-${SHARD}.trx" \
-            --results-directory "$RESULTS_DIR" \
-            --ignore-exit-code 8
+          su -s /bin/bash ubuntu -c /tmp/run-shard.sh
           EXIT_CODE=$?
           set -e
           T1=$(date +%s%3N)

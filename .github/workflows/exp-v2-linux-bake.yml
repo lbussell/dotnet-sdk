@@ -422,13 +422,12 @@ jobs:
           </configuration>
           EOF
 
-          # Hybrid fast NuGet config: local frozen cache + Testpackages + trimmed Helix public feeds
+          # Hybrid fast NuGet config: Testpackages + trimmed Helix public feeds (NUGET_PACKAGES=/opt/test-nuget stays warm!)
           cat > "$DEST/NuGet.hybrid.config" <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <configuration>
             <packageSources>
               <clear />
-              <add key="frozen-test-cache" value="/opt/test-nuget" />
               <add key="testpackages" value="__TEST_EXEC_DIR__/Testpackages" />
               <add key="dotnet-public" value="https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet-public/nuget/v3/index.json" />
               <add key="dotnet12" value="https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet12/nuget/v3/index.json" />
@@ -860,6 +859,7 @@ jobs:
           RUN apt-get update && apt-get install -y --no-install-recommends \
                 ca-certificates \
                 curl \
+                gcc \
                 git \
                 jq \
                 libgcc-s1 \
@@ -870,6 +870,7 @@ jobs:
                 python3 \
                 unzip \
                 zlib1g \
+                zlib1g-dev \
                 zstd \
               && rm -rf /var/lib/apt/lists/* \
               && git config --system --add safe.directory '*'
@@ -955,3 +956,48 @@ jobs:
         run: |
           rm -f "$GITHUB_WORKSPACE/.dotnet" "$GITHUB_WORKSPACE/artifacts" || true
           sudo umount /__w/dotnet-sdk/dotnet-sdk || true
+
+  patch-test-base:
+    if: contains(github.event.head_commit.message, '[patch-test-base]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        run: |
+          set -euo pipefail
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Layer NativeAOT linker (gcc + zlib1g-dev) onto slim test-base
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/patch-ctx
+          cat <<'EOF' > /tmp/patch-ctx/Dockerfile
+          FROM ghcr.io/lbussell/dotnet-sdk-v2-test:linux-x64
+          RUN apt-get update && apt-get install -y --no-install-recommends gcc zlib1g-dev \
+              && rm -rf /var/lib/apt/lists/*
+          EOF
+          T0=$(date +%s)
+          docker buildx build \
+            --file /tmp/patch-ctx/Dockerfile \
+            --output "type=image,name=${TEST_IMAGE},push=true,compression=zstd,compression-level=3,oci-mediatypes=true" \
+            --provenance=false \
+            --sbom=false \
+            /tmp/patch-ctx
+          T1=$(date +%s)
+          echo "Patched & pushed ${TEST_IMAGE} in $((T1 - T0))s"
+
+          docker buildx imagetools inspect --raw "${TEST_IMAGE}" > /tmp/oci-manifest.json
+          python3 - <<'PY'
+          import json
+          with open("/tmp/oci-manifest.json", encoding="utf-8") as f:
+              m = json.load(f)
+          total = 0
+          for i, layer in enumerate(m.get("layers", [])):
+              sz = layer["size"]
+              total += sz
+              print(f"  Layer {i}: {sz/1024/1024:8.2f} MB  ({sz} bytes)  {layer['digest'][:19]}")
+          print(f"TOTAL patched test-base compressed size: {total/1024/1024:.2f} MB ({total/1024/1024/1024:.3f} GB)")
+          PY
