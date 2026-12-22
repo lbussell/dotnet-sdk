@@ -83,7 +83,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 50
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Select affected tests (--verify-completeness) and plan balanced OS matrices
@@ -521,8 +521,8 @@ jobs:
             --dotnet-exe "$env:GITHUB_WORKSPACE\artifacts\bin\redist\$env:BUILD_CONFIG\dotnet\dotnet.exe"
           if ($LASTEXITCODE -ne 0) { throw "Windows bijection check failed" }
 
-      - name: Pack tiny pr-delta-win.tar.zst (when fan-out OR FullFramework job needed)
-        if: needs.plan.outputs.win_fanout == 'true' || needs.plan.outputs.run_fullfx == 'true'
+      - name: Pack tiny pr-delta-win.tar.zst (fan-out mode)
+        if: needs.plan.outputs.win_fanout == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -538,7 +538,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "compute-delta failed" }
 
       - name: Upload pr-delta-win artifact
-        if: needs.plan.outputs.win_fanout == 'true' || needs.plan.outputs.run_fullfx == 'true'
+        if: needs.plan.outputs.win_fanout == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: pr-delta-win
@@ -566,12 +566,68 @@ jobs:
             --in-place @extra
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Upload Windows in-place summary
+      - name: Run FullFramework (net472 + VS 2026 Desktop MSBuild) IN-PLACE (fast path)
+        if: needs.plan.outputs.win_fanout == 'false' && needs.plan.outputs.run_fullfx == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsInfo = (& $vswhere -all -prerelease -latest -products * -requires Microsoft.Component.MSBuild -format json | ConvertFrom-Json)[0]
+          $desktopMsbuild = Join-Path $vsInfo.installationPath "MSBuild\Current\Bin\MSBuild.exe"
+          $vsMajor = $vsInfo.installationVersion.Split('.')[0]
+          $vsInstDir = Join-Path $env:USERPROFILE "AppData\Local\Microsoft\VisualStudio\$vsMajor.0_$($vsInfo.instanceId)"
+          New-Item -ItemType Directory -Force -Path $vsInstDir | Out-Null
+          Set-Content -Path (Join-Path $vsInstDir "sdk.txt") -Value "UsePreviews=True" -Encoding ASCII
+
+          @'
+          {
+            "matrix": {
+              "include": [{
+                "id": "fullfx",
+                "runs": [
+                  {
+                    "project": "test/Microsoft.DotNet.MSBuildSdkResolver.Tests/Microsoft.DotNet.MSBuildSdkResolver.Tests.csproj",
+                    "assemblyName": "Microsoft.DotNet.MSBuildSdkResolver.Tests",
+                    "label": "net472-resolver"
+                  },
+                  {
+                    "project": "test/Microsoft.Win32.Msi.Tests/Microsoft.Win32.Msi.Tests.csproj",
+                    "assemblyName": "Microsoft.Win32.Msi.Tests",
+                    "label": "net472-msi"
+                  },
+                  {
+                    "project": "test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj",
+                    "assemblyName": "Microsoft.NET.Build.Tests",
+                    "label": "desktop-msbuild-fullfx",
+                    "filter": "FullyQualifiedName~TaskHostFactoryTests.|FullyQualifiedName~GivenThatWeWantToBuildALibrary.It_builds_the_library|FullyQualifiedName~GivenThatWeWantToBuildALibrary.It_can_use_implicitly_defined_compilation_constants"
+                  }
+                ]
+              }]
+            }
+          }
+          '@ | Set-Content "$env:RUNNER_TEMP\fullfx-plan.json" -Encoding UTF8
+
+          python scripts\ci\run-shard.py `
+            --plan-json "$env:RUNNER_TEMP\fullfx-plan.json" `
+            --test-dlls-json "artifacts\.pr-test-dlls.json" `
+            --base-root "$env:GITHUB_WORKSPACE" `
+            --dotnet-root "$env:GITHUB_WORKSPACE\artifacts\bin\redist\$env:BUILD_CONFIG\dotnet" `
+            --test-exec-template "artifacts\test-exec-files" `
+            --test-exec-dir "$env:RUNNER_TEMP\sdk-exec-ff" `
+            --test-nuget-dir "$env:GITHUB_WORKSPACE\artifacts\.nuget\packages" `
+            --results-dir "$env:RUNNER_TEMP\trx-ff" `
+            --summary-out "$env:RUNNER_TEMP\summaries\win-fullfx.json" `
+            --shard-id fullfx `
+            --run-netfx `
+            --desktop-msbuild $desktopMsbuild
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows in-place summaries
         if: always() && needs.plan.outputs.win_fanout == 'false'
         uses: actions/upload-artifact@v4
         with:
           name: summary-win-inplace
-          path: ${{ runner.temp }}\summaries\win-inplace.json
+          path: ${{ runner.temp }}\summaries\*.json
           retention-days: 1
           if-no-files-found: ignore
 
@@ -660,7 +716,7 @@ jobs:
 
   windows-test-fullfx:
     needs: [plan, windows-build]
-    if: needs.plan.outputs.run_fullfx == 'true'
+    if: needs.plan.outputs.run_fullfx == 'true' && needs.plan.outputs.win_fanout == 'true'
     runs-on: windows-2025-vs2026
     timeout-minutes: 10
     env:
@@ -815,7 +871,7 @@ jobs:
             --tags "base-${SNAP_TAG}" \
             --target-dir "$GITHUB_WORKSPACE" \
             --dmg-dir "$RUNNER_TEMP/dmgs" \
-            --long-window 30
+            --long-window 28
 
           hdiutil attach -readonly -nobrowse -noverify -mountpoint "$GITHUB_WORKSPACE/.v2-deps" "$RUNNER_TEMP/dmgs/macos-deps.dmg"
           rm -rf "$GITHUB_WORKSPACE/.dotnet" "$GITHUB_WORKSPACE/.packages"
@@ -970,7 +1026,7 @@ jobs:
             --oras "$ORAS" --repo "$ORAS_REPO" \
             --tags "base-${SNAP_TAG}" \
             --target-dir "$BASE" \
-            --skip-dmg --long-window 30
+            --skip-dmg --long-window 28
 
           # Overlay full PR delta on top of extracted base artifacts
           zstd -dc "$RUNNER_TEMP/pr-delta/pr-delta.tar.zst" | tar -xpf - -C "$BASE"

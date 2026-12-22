@@ -245,6 +245,7 @@ def main() -> int:
     shutil.rmtree(exec_dir, ignore_errors=True)
     shutil.rmtree(results_dir, ignore_errors=True)
     os.makedirs(os.path.join(exec_dir, ".dotnet"), exist_ok=True)
+    os.makedirs(os.path.join(exec_dir, ".home"), exist_ok=True)
     os.makedirs(os.path.join(exec_dir, ".nuget"), exist_ok=True)
     os.makedirs(os.path.join(exec_dir, "vstest-artifacts"), exist_ok=True)
     os.makedirs(results_dir, exist_ok=True)
@@ -253,6 +254,20 @@ def main() -> int:
 
     if os.path.isdir(args.test_exec_template):
         shutil.copytree(args.test_exec_template, exec_dir, dirs_exist_ok=True, symlinks=True)
+
+    # Overlay fresh $(TestLayoutDir) outputs (Container/{packaging,ProjectFiles,package} & testpackages)
+    # built during incremental MSBuild or carried in pr-delta.tar.zst
+    base_root_abs = os.path.abspath(args.base_root)
+    for cfg_cand in ("Release", "Debug"):
+        testing_dir = os.path.join(base_root_abs, "artifacts", "tmp", cfg_cand, "testing")
+        if os.path.isdir(testing_dir):
+            c_dir = os.path.join(testing_dir, "Container")
+            if os.path.isdir(c_dir):
+                shutil.copytree(c_dir, os.path.join(exec_dir, "Container"), dirs_exist_ok=True)
+            tp_dir = os.path.join(testing_dir, "testpackages")
+            if os.path.isdir(tp_dir):
+                shutil.copytree(tp_dir, os.path.join(exec_dir, "Testpackages"), dirs_exist_ok=True)
+            break
 
     dotnet_root = os.path.abspath(args.dotnet_root)
     with open(os.path.join(exec_dir, "global.json"), "w", encoding="utf-8") as f:

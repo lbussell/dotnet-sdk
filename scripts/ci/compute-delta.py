@@ -96,7 +96,8 @@ def mode_pack(args: argparse.Namespace) -> int:
     changed_bytes = 0
     scanned = 0
 
-    for full, rel in walk_bin(bin_root, args.config):
+    def check_file(full: str, rel: str):
+        nonlocal scanned, changed_bytes
         scanned += 1
         st = os.lstat(full)
         prev = base_manifest.get(rel)
@@ -104,17 +105,30 @@ def mode_pack(args: argparse.Namespace) -> int:
             cur_link = "SYMLINK:" + os.readlink(full)
             if prev is None or prev[2] != cur_link:
                 changed_rels.append(rel)
-            continue
+            return
 
         if prev is not None and prev[0] == st.st_size and prev[1] == st.st_mtime_ns:
-            continue
+            return
 
         if prev is not None and prev[0] == st.st_size and prev[2] and not prev[2].startswith("SYMLINK:"):
             if sha256_file(full) == prev[2]:
-                continue
+                return
 
         changed_rels.append(rel)
         changed_bytes += st.st_size
+
+    for full, rel in walk_bin(bin_root, args.config):
+        check_file(full, rel)
+
+    # Also carry any changed $(TestLayoutDir) Container/ or testpackages/ outputs in pr-delta
+    for sub in ("Container", "testpackages"):
+        sub_root = os.path.join(repo, "artifacts", "tmp", args.config, "testing", sub)
+        if os.path.isdir(sub_root):
+            for dp, _, files in os.walk(sub_root):
+                for fn in sorted(files):
+                    full = os.path.join(dp, fn)
+                    rel = os.path.relpath(full, repo).replace("\\", "/")
+                    check_file(full, rel)
 
     extra_staged = []
     for spec in args.extra_file or []:

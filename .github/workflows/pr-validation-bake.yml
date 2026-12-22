@@ -40,7 +40,7 @@ jobs:
   # LINUX x64: Dual GHCR OCI images (build-base + pre-chowned slim test-base)
   # ============================================================================
   bake-linux:
-    if: ${{ contains(inputs.platforms || 'macos', 'linux') }}
+    if: ${{ contains(inputs.platforms || 'linux,windows,macos', 'linux') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -459,7 +459,7 @@ jobs:
   # WINDOWS x64 + FullFramework: ORAS on ghcr.io (:deps, :build, :test-base)
   # ============================================================================
   bake-windows:
-    if: ${{ contains(inputs.platforms || 'macos', 'windows') }}
+    if: ${{ contains(inputs.platforms || 'linux,windows,macos', 'windows') }}
     runs-on: windows-2025-vs2026
     timeout-minutes: 30
     env:

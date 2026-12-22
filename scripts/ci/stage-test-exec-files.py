@@ -55,6 +55,7 @@ def main() -> int:
         ("template_feed", "template_feed"),
         ("documentation/TemplateEngine/Samples", "TemplateSamples"),
         (f"artifacts/tmp/{args.config}/testing/testpackages", "Testpackages"),
+        (f"artifacts/tmp/{args.config}/testing/Container", "Container"),
         ("test/Microsoft.NET.Build.Tasks.Tests/LockFiles", "LockFiles"),
     ]
     for src_rel, dst_rel in dirs_to_copy:
