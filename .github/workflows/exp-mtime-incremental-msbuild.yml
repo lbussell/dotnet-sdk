@@ -1,0 +1,393 @@
+name: "Exp 4: Mtime MSBuild Incremental"
+
+on:
+  push:
+    branches:
+      - 'exp/gha-mtime-incremental-msbuild'
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_SESSIONID: gha-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+  DOTNET_INSTALL_TEST_RUNTIMES: 'false'
+  DOTNET_NOLOGO: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+  DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: '0'
+  DOTNET_SYSTEM_NET_SECURITY_NOREVOCATIONCHECKBYDEFAULT: 'true'
+
+jobs:
+  build:
+    name: Mtime Incremental (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            runner: ubuntu-latest
+    env:
+      NUGET_PACKAGES: ${{ github.workspace }}/.packages/
+      DOTNET_ROOT: ${{ github.workspace }}/.dotnet
+      DOTNET_INSTALL_DIR: ${{ github.workspace }}/.dotnet
+      DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR: ${{ github.workspace }}/.dotnet
+      EXP4_SOURCE_REVISION_ID: '0000000000000000000000000000000000000000'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 20
+          persist-credentials: false
+
+      - name: Restore deps cache (.dotnet + .packages + toolset)
+        id: restore-deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .dotnet
+            .packages
+            artifacts/toolset
+          key: exp4-mtime-deps-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('global.json', 'eng/Versions.props', 'eng/Version.Details.props', 'eng/ManualVersions.props', 'Directory.Packages.props', 'NuGet.config') }}
+
+      - name: Restore build cache (artifacts/bin + obj + packages)
+        id: restore-build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            artifacts/bin
+            artifacts/obj
+            artifacts/packages
+            artifacts/.exp4-base-state.json
+          key: exp4-mtime-build-${{ runner.os }}-${{ runner.arch }}-v1-${{ github.sha }}
+          restore-keys: |
+            exp4-mtime-build-${{ runner.os }}-${{ runner.arch }}-v1-
+
+      - name: Determine mode (seed vs incremental)
+        id: mode
+        shell: bash
+        run: |
+          if [[ -n "${{ steps.restore-build.outputs.cache-matched-key }}" && -f "artifacts/.exp4-base-state.json" && -x ".dotnet/dotnet" ]]; then
+            echo "is_incremental=true" >> "$GITHUB_OUTPUT"
+            echo "Mode: INCREMENTAL (matched build cache: ${{ steps.restore-build.outputs.cache-matched-key }})"
+          else
+            echo "is_incremental=false" >> "$GITHUB_OUTPUT"
+            echo "Mode: SEED (cold/base build)"
+          fi
+
+      - name: Bootstrap .dotnet and restore redist closure (seed only)
+        if: steps.restore-deps.outputs.cache-hit != 'true' || steps.mode.outputs.is_incremental != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          COMMON_PROPS=(
+            "/p:Configuration=Debug"
+            "/p:SkipUsingCrossgen=true"
+            "/p:SkipBuildingInstallers=true"
+            "/p:SkipBuildingArchives=true"
+            "/p:_ShouldPublishDotnetAot=false"
+            "/p:EnableSourceControlManagerQueries=false"
+            "/p:EnableSourceLink=false"
+            "/p:SourceRevisionId=${EXP4_SOURCE_REVISION_ID}"
+            "/p:ContinuousIntegrationBuild=false"
+            "/p:RepoRoot=${PWD}/"
+          )
+
+          ./eng/common/build.sh --restore \
+            --projects "${PWD}/src/Layout/redist/redist.csproj" \
+            /p:SkipUsingCrossgen=true \
+            /p:SkipBuildingInstallers=true \
+            /p:SkipBuildingArchives=true \
+            /p:_ShouldPublishDotnetAot=false \
+            /p:EnableSourceControlManagerQueries=false \
+            /p:EnableSourceLink=false \
+            /p:SourceRevisionId="${EXP4_SOURCE_REVISION_ID}"
+
+          # Restore projects invoked via <MSBuild> inside GenerateLayout.targets that are not
+          # direct ProjectReferences of redist.csproj.
+          EXTRA_PROJECTS=(
+            "src/Layout/redist/tools/tool_fsc.csproj"
+            "src/BlazorWasmSdk/Tool/Microsoft.NET.Sdk.BlazorWebAssembly.Tool.csproj"
+            "src/StaticWebAssetsSdk/Tool/Microsoft.NET.Sdk.StaticWebAssets.Tool.csproj"
+            "src/RazorSdk/Tool/Microsoft.NET.Sdk.Razor.Tool.csproj"
+            "src/WebSdk/ProjectSystem/Tasks/Microsoft.NET.Sdk.Web.ProjectSystem.Tasks.csproj"
+            "src/WebSdk/Publish/Tasks/Microsoft.NET.Sdk.Publish.Tasks.csproj"
+            "src/WebSdk/Web/Tasks/Microsoft.NET.Sdk.Web.Tasks.csproj"
+            "src/WebSdk/Worker/Tasks/Microsoft.NET.Sdk.Worker.Tasks.csproj"
+          )
+          for proj in "${EXTRA_PROJECTS[@]}"; do
+            echo "Restoring extra layout project: $proj"
+            ./.dotnet/dotnet restore "$proj" "${COMMON_PROPS[@]}" --nologo -v:minimal
+          done
+
+      - name: Restore git mtimes (seed normalize or PR diff restore)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import time
+
+          t0 = time.perf_counter()
+          state_path = "artifacts/.exp4-base-state.json"
+          is_incremental = os.environ.get("IS_INCREMENTAL") == "true"
+
+          def git_bytes(*args):
+              return subprocess.check_output(["git", *args])
+
+          def list_tracked_files():
+              raw = git_bytes("ls-files", "-z")
+              return [p.decode("utf-8", errors="surrogateescape") for p in raw.split(b"\0") if p]
+
+          if not is_incremental:
+              head_sha = git_bytes("rev-parse", "HEAD").decode().strip()
+              commit_epoch = int(git_bytes("show", "-s", "--format=%ct", "HEAD").decode().strip())
+              # Keep source mtimes strictly older than any build output produced in this run,
+              # and on an exact integer second so tar preserves them bit-for-bit.
+              base_epoch = min(commit_epoch, int(time.time()) - 3600)
+              files = list_tracked_files()
+              touched = 0
+              for rel in files:
+                  if os.path.exists(rel) and not os.path.islink(rel):
+                      os.utime(rel, (base_epoch, base_epoch))
+                      touched += 1
+              os.makedirs("artifacts", exist_ok=True)
+              state = {
+                  "base_sha": head_sha,
+                  "base_epoch": base_epoch,
+                  "tracked_count": touched,
+              }
+              with open(state_path, "w", encoding="utf-8") as f:
+                  json.dump(state, f, indent=2)
+              dt = (time.perf_counter() - t0) * 1000
+              print(f"[seed] Normalized {touched} tracked files to base_epoch={base_epoch} (HEAD={head_sha[:10]}) in {dt:.1f} ms")
+          else:
+              with open(state_path, "r", encoding="utf-8") as f:
+                  state = json.load(f)
+              base_sha = state["base_sha"]
+              base_epoch = int(state["base_epoch"])
+
+              # Check whether actions/cache preserved sub-second mtime precision.
+              for sample_key in ("sample_output_file", "sample_package_file"):
+                  info = state.get(sample_key)
+                  if info and os.path.exists(info["path"]):
+                      actual_ns = os.stat(info["path"]).st_mtime_ns
+                      saved_ns = info["mtime_ns"]
+                      print(f"[mtime-check] {sample_key}: {info['path']}")
+                      print(f"  saved_ns   = {saved_ns} (subsec={saved_ns % 1_000_000_000})")
+                      print(f"  restored_ns= {actual_ns} (subsec={actual_ns % 1_000_000_000}) exact_match={actual_ns == saved_ns}")
+
+              # Ensure base_sha commit is available for git diff.
+              rc = subprocess.run(["git", "cat-file", "-e", f"{base_sha}^{{commit}}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+              if rc != 0:
+                  print(f"[incremental] Fetching base_sha {base_sha} ...")
+                  subprocess.check_call(["git", "fetch", "--no-tags", "--depth=50", "origin", base_sha])
+
+              diff_raw = git_bytes("diff", "--name-only", "-z", "--diff-filter=ACMRT", f"{base_sha}..HEAD")
+              changed = {p.decode("utf-8", errors="surrogateescape") for p in diff_raw.split(b"\0") if p}
+
+              del_raw = git_bytes("diff", "--name-only", "-z", "--diff-filter=D", f"{base_sha}..HEAD")
+              deleted = [p.decode("utf-8", errors="surrogateescape") for p in del_raw.split(b"\0") if p]
+
+              files = list_tracked_files()
+              reset_count = 0
+              kept_changed = []
+              now_ts = time.time()
+              for rel in files:
+                  if not os.path.exists(rel) or os.path.islink(rel):
+                      continue
+                  if rel in changed:
+                      os.utime(rel, (now_ts, now_ts))
+                      kept_changed.append(rel)
+                  else:
+                      os.utime(rel, (base_epoch, base_epoch))
+                      reset_count += 1
+
+              dt = (time.perf_counter() - t0) * 1000
+              print(f"[incremental] base_sha={base_sha[:10]} -> HEAD={git_bytes('rev-parse', 'HEAD').decode().strip()[:10]}")
+              print(f"[incremental] Reset {reset_count} untouched files to base_epoch={base_epoch}; kept {len(kept_changed)} changed files at now ({len(deleted)} deleted) in {dt:.1f} ms")
+              for c in sorted(kept_changed):
+                  print(f"  changed: {c}")
+          PY
+        env:
+          IS_INCREMENTAL: ${{ steps.mode.outputs.is_incremental }}
+
+      - name: Build redist.csproj (--no-restore /graph)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="${PWD}/.dotnet:${PATH}"
+          if [[ "${{ steps.mode.outputs.is_incremental }}" == "true" ]]; then
+            FILE_VERBOSITY="detailed"
+          else
+            FILE_VERBOSITY="normal"
+          fi
+
+          ./.dotnet/dotnet build src/Layout/redist/redist.csproj \
+            --no-restore \
+            -c Debug \
+            /graph \
+            /m \
+            /nr:false \
+            /nologo \
+            /tl:off \
+            /v:minimal \
+            /clp:Summary\;PerformanceSummary \
+            "/flp1:logfile=/tmp/exp4-build.log;verbosity=${FILE_VERBOSITY};PerformanceSummary" \
+            /warnaserror \
+            /warnnotaserror:NU1901\;NU1902\;NU1903\;NU1904 \
+            /p:AdditionalWarningsNotAsErrors="NU1901%3BNU1902%3BNU1903%3BNU1904" \
+            /p:SkipUsingCrossgen=true \
+            /p:SkipBuildingInstallers=true \
+            /p:SkipBuildingArchives=true \
+            /p:_ShouldPublishDotnetAot=false \
+            /p:EnableSourceControlManagerQueries=false \
+            /p:EnableSourceLink=false \
+            /p:SourceRevisionId="${EXP4_SOURCE_REVISION_ID}" \
+            /p:ContinuousIntegrationBuild=false \
+            /p:TreatWarningsAsErrors=true \
+            /p:RepoRoot="${PWD}/"
+
+      - name: Record sample mtimes for cache precision verification (seed only)
+        if: steps.mode.outputs.is_incremental != 'true'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob, json, os
+          state_path = "artifacts/.exp4-base-state.json"
+          with open(state_path, "r", encoding="utf-8") as f:
+              state = json.load(f)
+
+          candidates = glob.glob("artifacts/obj/redist/Debug/incremental-layout/*.complete") + glob.glob("artifacts/bin/redist/Debug/dotnet.dll")
+          if candidates:
+              p = candidates[0]
+              state["sample_output_file"] = {"path": p, "mtime_ns": os.stat(p).st_mtime_ns}
+
+          pkg_candidates = glob.glob(".packages/microsoft.netcore.app.ref/*/*.nuspec")
+          if pkg_candidates:
+              p = pkg_candidates[0]
+              state["sample_package_file"] = {"path": p, "mtime_ns": os.stat(p).st_mtime_ns}
+
+          with open(state_path, "w", encoding="utf-8") as f:
+              json.dump(state, f, indent=2)
+          print(json.dumps(state, indent=2))
+          PY
+
+      - name: Analyze MSBuild log and verify built SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+
+          log_path = "/tmp/exp4-build.log"
+          with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+              text = f.read()
+
+          # Track projects that actually ran Csc/Vbc vs skipped CoreCompile.
+          compiled_projects = []
+          skipped_corecompile = 0
+          csc_invocations = 0
+
+          # Parse MSBuild detailed/normal log lines.
+          # Example detailed line:
+          #   12>Target "CoreCompile" skipped, due to false condition; ...
+          #   12>Skipping target "CoreCompile" because all output files are up-to-date with respect to the input files.
+          #   12>Target "CoreCompile" in file "...":
+          #   12>  Using shared compilation with compiler from directory: ...
+          #   12>  .../csc.dll /noconfig ... /out:obj/.../Foo.dll ...
+          proj_by_node = {}
+          for line in text.splitlines():
+              m_proj = re.match(r"^\s*(\d+)>Project \"([^\"]+)\" on node", line)
+              if m_proj:
+                  proj_by_node[m_proj.group(1)] = m_proj.group(2)
+              if 'Skipping target "CoreCompile" because all output files are up-to-date' in line:
+                  skipped_corecompile += 1
+              m_out = re.search(r"/out:(\S+\.(?:dll|exe))", line)
+              if m_out and ("csc.dll" in line or "vbc.dll" in line):
+                  csc_invocations += 1
+                  compiled_projects.append(m_out.group(1))
+
+          print("=== CoreCompile Summary ===")
+          print(f"Csc/Vbc invocations (compiled): {csc_invocations}")
+          print(f"CoreCompile targets skipped (up-to-date): {skipped_corecompile}")
+          if compiled_projects:
+              print("Compiled outputs:")
+              for p in sorted(set(compiled_projects)):
+                  print(f"  - {p}")
+
+          # Check key redist incremental targets.
+          key_targets = [
+              "_LayoutBundledComponentsIncrementally",
+              "_ExtractBundledArchivesIncrementally",
+              "_ValidateBundledComponentsLayoutMapping",
+              "_GenerateRoslynAppHosts",
+              "_GenerateMSBuildAppHost",
+              "GenerateSdkRuntimeIdentifierChain",
+              "OverlaySdkOnLKG",
+              "PublishFSharp",
+              "PublishContainers",
+              "PublishNetSdks",
+              "PublishBlazorWasmTools",
+              "PublishStaticWebAssetsTools",
+              "PublishRazorSdkTools",
+          ]
+          print("\n=== Key redist.csproj Targets ===")
+          for t in key_targets:
+              skipped_utd = len(re.findall(rf'Skipping target "{re.escape(t)}" because all output files are up-to-date', text))
+              skipped_cond = len(re.findall(rf'Target "{re.escape(t)}" skipped, due to false condition', text))
+              ran = len(re.findall(rf'Target "{re.escape(t)}" in file ', text))
+              print(f"  {t}: ran={ran}, skipped_up_to_date={skipped_utd}, skipped_cond={skipped_cond}")
+
+          # Print top entries from Project Performance Summary and Target Performance Summary.
+          for header in ("Project Performance Summary:", "Target Performance Summary:"):
+              idx = text.rfind(header)
+              if idx != -1:
+                  section = text[idx:].splitlines()
+                  print(f"\n=== {header} (top 20 slowest) ===")
+                  rows = []
+                  for s in section[1:]:
+                      if s.strip() == "" or s.startswith("Task Performance Summary"):
+                          if rows:
+                              break
+                          continue
+                      if re.match(r"^\s*\d+\s+ms\s+", s):
+                          rows.append(s)
+                  for r in rows[-20:]:
+                      print(r)
+          PY
+
+          echo ""
+          echo "=== Verify artifacts/bin/redist/Debug/dotnet/dotnet ==="
+          DOTNET_CLI_HOME="/tmp/exp4-cli-home" \
+            ./artifacts/bin/redist/Debug/dotnet/dotnet --version
+          DOTNET_CLI_HOME="/tmp/exp4-cli-home" \
+            ./artifacts/bin/redist/Debug/dotnet/dotnet --help | head -n 5
+
+          echo ""
+          echo "=== Disk usage breakdown ==="
+          du -sh .dotnet .packages artifacts/toolset artifacts/bin artifacts/bin/redist/Debug/dotnet-installer artifacts/bin/redist/Debug/dotnet artifacts/obj artifacts/obj/redist/Debug/redist-downloads artifacts/packages 2>/dev/null || true
+
+      - name: Save deps cache (seed only)
+        if: steps.restore-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .dotnet
+            .packages
+            artifacts/toolset
+          key: exp4-mtime-deps-${{ runner.os }}-${{ runner.arch }}-v1-${{ hashFiles('global.json', 'eng/Versions.props', 'eng/Version.Details.props', 'eng/ManualVersions.props', 'Directory.Packages.props', 'NuGet.config') }}
+
+      - name: Save build cache (seed only)
+        if: steps.mode.outputs.is_incremental != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            artifacts/bin
+            artifacts/obj
+            artifacts/packages
+            artifacts/.exp4-base-state.json
+          key: exp4-mtime-build-${{ runner.os }}-${{ runner.arch }}-v1-${{ github.sha }}
