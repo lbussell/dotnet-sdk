@@ -40,5 +40,15 @@ namespace Microsoft.DotNet.Tests
 
             result.ExitCode.Should().Be(1);
         }
+
+        [TestMethod]
+        public void InfoCommandDisplaysProcessArchitecture()
+        {
+            CommandResult result = new DotnetCommand(Log)
+                .Execute("--info");
+
+            result.Should().Pass();
+            result.StdOut.Should().Contain($" Process Arch: {RuntimeInformation.ProcessArchitecture}");
+        }
     }
 }
