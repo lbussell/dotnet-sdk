@@ -220,12 +220,8 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="${PWD}/.dotnet:${PATH}"
-          if [[ "${{ steps.mode.outputs.is_incremental }}" == "true" ]]; then
-            FILE_VERBOSITY="detailed"
-          else
-            FILE_VERBOSITY="normal"
-          fi
-
+          # Use minimal file logger (zero detailed log I/O overhead) with PerformanceSummary
+          # so Task Performance Summary reports exact Csc/Vbc invocations.
           ./.dotnet/dotnet build src/Layout/redist/redist.csproj \
             --no-restore \
             -c Debug \
@@ -236,7 +232,7 @@ jobs:
             /tl:off \
             /v:minimal \
             /clp:Summary\;PerformanceSummary \
-            "/flp1:logfile=/tmp/exp4-build.log;verbosity=${FILE_VERBOSITY};PerformanceSummary" \
+            "/flp1:logfile=/tmp/exp4-build.log;verbosity=minimal;PerformanceSummary" \
             /warnaserror \
             /warnnotaserror:NU1901\;NU1902\;NU1903\;NU1904 \
             /p:AdditionalWarningsNotAsErrors="NU1901%3BNU1902%3BNU1903%3BNU1904" \
@@ -349,15 +345,15 @@ jobs:
               for r in reasons[:25]:
                   print("  " + " | ".join(x.strip() for x in r.strip().splitlines()))
 
-          # Print top entries from Project Performance Summary and Target Performance Summary.
-          for header in ("Project Performance Summary:", "Target Performance Summary:"):
+          # Print top entries from Project, Target, and Task Performance Summaries.
+          for header in ("Project Performance Summary:", "Target Performance Summary:", "Task Performance Summary:"):
               idx = text.rfind(header)
               if idx != -1:
                   section = text[idx:].splitlines()
                   print(f"\n=== {header} (top 20 slowest) ===")
                   rows = []
                   for s in section[1:]:
-                      if s.strip() == "" or s.startswith("Task Performance Summary"):
+                      if s.strip() == "" or s.startswith("Task Performance Summary") or s.startswith("Target Performance Summary") or re.match(r"^\s*\d+\s+Warning\(s\)", s):
                           if rows:
                               break
                           continue
