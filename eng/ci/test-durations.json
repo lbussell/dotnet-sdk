@@ -9,17 +9,17 @@
   "defaultUnknownProjectSeconds": 45,
   "projects": {
     "src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests.csproj": {
-      "totalSeconds": 380,
+      "totalSeconds": 510,
       "classes": {
-        "Microsoft.CodeQuality.Analyzers.ApiDesignGuidelines.UnitTests": 85,
-        "Microsoft.NetCore.Analyzers.Runtime.UnitTests": 80,
-        "Microsoft.NetCore.Analyzers.Security.UnitTests": 75,
-        "Microsoft.NetCore.Analyzers.Performance.UnitTests": 40,
-        "Microsoft.NetFramework.Analyzers.UnitTests": 35,
-        "Microsoft.CodeQuality.Analyzers.Maintainability.UnitTests": 22,
-        "Microsoft.CodeQuality.Analyzers.QualityGuidelines.UnitTests": 18,
-        "Microsoft.NetCore.Analyzers.InteropServices.UnitTests": 12,
-        "Microsoft.NetCore.Analyzers.Usage.UnitTests": 10
+        "Microsoft.NetCore.Analyzers.Performance.UnitTests": 145,
+        "Microsoft.NetCore.Analyzers.Runtime.UnitTests": 112,
+        "Microsoft.NetCore.Analyzers.Security.UnitTests": 62,
+        "Microsoft.CodeQuality.Analyzers.ApiDesignGuidelines.UnitTests": 46,
+        "Microsoft.CodeQuality.Analyzers.QualityGuidelines.UnitTests": 38,
+        "Microsoft.CodeQuality.Analyzers.Maintainability.UnitTests": 30,
+        "Microsoft.NetFramework.Analyzers.UnitTests": 28,
+        "Microsoft.NetCore.Analyzers.Usage.UnitTests": 26,
+        "Microsoft.NetCore.Analyzers.InteropServices.UnitTests": 20
       }
     },
     "test/dotnet.Tests/dotnet.Tests.csproj": {

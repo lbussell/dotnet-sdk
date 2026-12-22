@@ -188,6 +188,11 @@ def build_clean_env(
         env["NUGET_PACKAGES"] = test_nuget_dir
     if desktop_msbuild:
         env["DOTNET_SDK_TEST_MSBUILD_PATH"] = desktop_msbuild
+        for cfg_cand in ("Release", "Debug"):
+            res_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(dotnet_root))), "Microsoft.DotNet.MSBuildSdkResolver", cfg_cand, "net472")
+            if os.path.isdir(res_dir):
+                env["DOTNET_SDK_TEST_MSBUILDSDKRESOLVER_FOLDER"] = res_dir
+                break
     return env
 
 
@@ -271,8 +276,13 @@ def main() -> int:
             break
 
     dotnet_root = os.path.abspath(args.dotnet_root)
-    with open(os.path.join(exec_dir, "global.json"), "w", encoding="utf-8") as f:
-        json.dump({"sdk": {"paths": [dotnet_root + os.sep]}}, f)
+    for gj_path in (
+        os.path.join(exec_dir, "global.json"),
+        os.path.join(base_root_abs, "artifacts", "bin", "global.json"),
+    ):
+        if os.path.isdir(os.path.dirname(gj_path)):
+            with open(gj_path, "w", encoding="utf-8") as f:
+                json.dump({"sdk": {"paths": [dotnet_root + os.sep]}}, f)
 
     if args.test_nuget_dir and os.path.isdir(args.test_nuget_dir):
         pkg_link = os.path.join(exec_dir, ".nuget", "packages")

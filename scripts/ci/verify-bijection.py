@@ -15,11 +15,11 @@ from collections import defaultdict
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 
 
-def list_tests(dotnet_exe: str, dll_path: str, flt: str | None) -> list[str]:
+def list_tests(dotnet_exe: str, dll_path: str, flt: str | None, env: dict[str, str]) -> list[str]:
     cmd = [dotnet_exe, "exec", dll_path, "--list-tests", "--ignore-exit-code", "8"]
     if flt:
         cmd.extend(["--filter", flt])
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
     if proc.returncode not in (0, 8):
         raise RuntimeError(f"--list-tests failed (rc={proc.returncode}) for {dll_path}:\n{proc.stdout[-1000:]}")
     clean_lines = [ANSI_RE.sub("", ln).rstrip("\r") for ln in proc.stdout.splitlines()]
@@ -99,6 +99,20 @@ def main() -> int:
         return 0
 
     base_root = os.path.abspath(args.base_root)
+    dotnet_root = os.path.dirname(os.path.abspath(args.dotnet_exe))
+    list_env = os.environ.copy()
+    list_env["DOTNET_ROOT"] = dotnet_root
+    list_env["DOTNET_INSTALL_DIR"] = dotnet_root
+    list_env["DOTNET_MULTILEVEL_LOOKUP"] = "0"
+    for cand in (
+        os.path.join(base_root, "test-exec-files"),
+        os.path.join(base_root, "artifacts", "test-exec-files"),
+        os.path.join(base_root, "TestExecutionDirectoryFiles"),
+    ):
+        if os.path.isdir(cand):
+            list_env["DOTNET_SDK_TEST_EXECUTION_DIRECTORY"] = cand
+            list_env["DOTNET_SDK_TEST_ASSETS_DIRECTORY"] = os.path.join(cand, "TestAssets")
+            break
     failures = 0
 
     for proj, filters in sorted(split_projs.items()):
@@ -113,8 +127,8 @@ def main() -> int:
             continue
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(filters) + 1)) as ex:
-            fut_all = ex.submit(list_tests, args.dotnet_exe, dll, None)
-            fut_parts = [ex.submit(list_tests, args.dotnet_exe, dll, flt) for flt in filters]
+            fut_all = ex.submit(list_tests, args.dotnet_exe, dll, None, list_env)
+            fut_parts = [ex.submit(list_tests, args.dotnet_exe, dll, flt, list_env) for flt in filters]
             all_tests = fut_all.result()
             part_lists = [f.result() for f in fut_parts]
 
