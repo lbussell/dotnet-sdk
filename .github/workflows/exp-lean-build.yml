@@ -1,0 +1,193 @@
+name: "Exp 1: Lean Clean Build"
+
+on:
+  push:
+    branches:
+      - 'exp/gha-lean-build'
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_SESSIONID: gha-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+  DOTNET_INSTALL_TEST_RUNTIMES: 'false'
+  DOTNET_NOLOGO: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+  DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: '0'
+  DOTNET_SYSTEM_NET_SECURITY_NOREVOCATIONCHECKBYDEFAULT: 'true'
+  OPENSSL_ENABLE_SHA1_SIGNATURES: '1'
+  BUILD_CONFIG: 'Debug'
+
+jobs:
+  lean-clean-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Restore .dotnet cache
+        id: cache-dotnet
+        uses: actions/cache/restore@v4
+        with:
+          path: .dotnet
+          key: exp1-lean-dotnet-${{ runner.os }}-${{ hashFiles('global.json') }}
+
+      - name: Restore .packages cache
+        id: cache-packages
+        uses: actions/cache/restore@v4
+        with:
+          path: .packages
+          key: exp1-lean-packages-${{ runner.os }}-${{ hashFiles('global.json', 'eng/Versions.props', 'eng/Version.Details.props', 'eng/ManualVersions.props', 'Directory.Packages.props', 'NuGet.config') }}
+          restore-keys: |
+            exp1-lean-packages-${{ runner.os }}-
+
+      - name: Bootstrap .NET SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_VER=$(jq -r '.tools.dotnet' global.json)
+          echo "Target bootstrap SDK: $SDK_VER"
+          if [[ -d ".dotnet/sdk/$SDK_VER" ]]; then
+            echo "Bootstrap SDK $SDK_VER already present from cache."
+          else
+            echo "Installing bootstrap SDK $SDK_VER (DOTNET_INSTALL_TEST_RUNTIMES=$DOTNET_INSTALL_TEST_RUNTIMES)..."
+            curl -sSL --retry 5 https://builds.dotnet.microsoft.com/dotnet/scripts/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
+            chmod +x /tmp/dotnet-install.sh
+            if ! /tmp/dotnet-install.sh --version "$SDK_VER" --install-dir "$PWD/.dotnet" --skip-non-versioned-files; then
+              /tmp/dotnet-install.sh --version "$SDK_VER" --install-dir "$PWD/.dotnet" --skip-non-versioned-files --azure-feed "https://ci.dot.net/public"
+            fi
+            printf '%s' "$SDK_VER" > "$PWD/.dotnet/.version"
+          fi
+          echo "DOTNET_ROOT=$PWD/.dotnet" >> "$GITHUB_ENV"
+          echo "DOTNET_INSTALL_DIR=$PWD/.dotnet" >> "$GITHUB_ENV"
+          echo "NUGET_PACKAGES=$PWD/.packages" >> "$GITHUB_ENV"
+          echo "$PWD/.dotnet" >> "$GITHUB_PATH"
+          "$PWD/.dotnet/dotnet" --version
+
+      - name: Restore lean redist graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/tmp
+          cat <<'EOF' > artifacts/tmp/lean-redist-restore.proj
+          <Project Sdk="Microsoft.Build.Traversal">
+            <ItemGroup>
+              <ProjectReference Include="$(RepoRoot)src/Layout/redist/redist.csproj" />
+              <ProjectReference Include="$(RepoRoot)src/Layout/redist/tools/tool_fsc.csproj" />
+              <ProjectReference Include="$(RepoRoot)src/WebSdk/Worker/Tasks/Microsoft.NET.Sdk.Worker.Tasks.csproj" />
+              <ProjectReference Include="$(RepoRoot)src/WebSdk/Publish/Tasks/Microsoft.NET.Sdk.Publish.Tasks.csproj" />
+              <ProjectReference Include="$(RepoRoot)src/WebSdk/ProjectSystem/Tasks/Microsoft.NET.Sdk.Web.ProjectSystem.Tasks.csproj" />
+              <ProjectReference Include="$(RepoRoot)src/WebSdk/Web/Tasks/Microsoft.NET.Sdk.Web.Tasks.csproj" />
+              <ProjectReference Include="$(RepoRoot)src/BlazorWasmSdk/Tool/Microsoft.NET.Sdk.BlazorWebAssembly.Tool.csproj" />
+              <ProjectReference Include="$(RepoRoot)src/StaticWebAssetsSdk/Tool/Microsoft.NET.Sdk.StaticWebAssets.Tool.csproj" />
+              <ProjectReference Include="$(RepoRoot)src/RazorSdk/Tool/Microsoft.NET.Sdk.Razor.Tool.csproj" />
+            </ItemGroup>
+          </Project>
+          EOF
+          "$PWD/.dotnet/dotnet" msbuild artifacts/tmp/lean-redist-restore.proj \
+            -t:Restore \
+            -m \
+            -nologo \
+            -v:minimal \
+            -nr:false \
+            -clp:Summary \
+            -p:Configuration="$BUILD_CONFIG" \
+            -p:RepoRoot="$PWD/" \
+            -p:DotNetTool="$PWD/.dotnet/dotnet" \
+            -p:RestoreUseStaticGraphEvaluation=true \
+            -p:SkipUsingCrossgen=true \
+            -p:SkipBuildingInstallers=true \
+            -p:SkipBuildingArchives=true \
+            -p:EnableDefaultArtifacts=false \
+            -p:_ShouldPublishDotnetAot=false \
+            -p:ContinuousIntegrationBuild=true
+
+      - name: Compile and layout redist SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PWD/.dotnet/dotnet" msbuild src/Layout/redist/redist.csproj \
+            -m \
+            -mt \
+            -graph \
+            -nologo \
+            -v:minimal \
+            -nr:false \
+            -clp:"Summary;PerformanceSummary" \
+            -warnaserror \
+            -warnnotaserror:"NU1901;NU1902;NU1903;NU1904" \
+            -p:AdditionalWarningsNotAsErrors="NU1901%3BNU1902%3BNU1903%3BNU1904" \
+            -p:TreatWarningsAsErrors=true \
+            -p:Configuration="$BUILD_CONFIG" \
+            -p:RepoRoot="$PWD/" \
+            -p:DotNetTool="$PWD/.dotnet/dotnet" \
+            -p:Restore=false \
+            -p:SkipUsingCrossgen=true \
+            -p:SkipBuildingInstallers=true \
+            -p:SkipBuildingArchives=true \
+            -p:EnableDefaultArtifacts=false \
+            -p:_ShouldPublishDotnetAot=false \
+            -p:ContinuousIntegrationBuild=true
+
+      - name: Smoke test built SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILT_DOTNET_DIR="$PWD/artifacts/bin/redist/$BUILD_CONFIG/dotnet"
+          BUILT_DOTNET="$BUILT_DOTNET_DIR/dotnet"
+          test -x "$BUILT_DOTNET"
+
+          SMOKE_DIR="/tmp/exp1-smoke-app"
+          rm -rf "$SMOKE_DIR"
+          mkdir -p "$SMOKE_DIR"
+
+          export DOTNET_ROOT="$BUILT_DOTNET_DIR"
+          export DOTNET_MULTILEVEL_LOOKUP=0
+          export DOTNET_CLI_HOME="/tmp/exp1-smoke-cli-home"
+          export NUGET_PACKAGES="/tmp/exp1-smoke-packages"
+          export DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0
+          export DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1
+
+          pushd "$SMOKE_DIR" >/dev/null
+          echo "=== Built SDK --version ==="
+          "$BUILT_DOTNET" --version
+          echo "=== Built SDK --info ==="
+          INFO_OUT=$("$BUILT_DOTNET" --info)
+          echo "$INFO_OUT"
+          echo "$INFO_OUT" | grep -F "artifacts/bin/redist/$BUILD_CONFIG/dotnet/sdk/"
+
+          echo "=== Built SDK new console + run ==="
+          "$BUILT_DOTNET" new console --name SmokeApp -o "$SMOKE_DIR/SmokeApp"
+          "$BUILT_DOTNET" run --project "$SMOKE_DIR/SmokeApp/SmokeApp.csproj"
+          popd >/dev/null
+
+      - name: Report sizes and diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== Directory sizes ==="
+          du -sh .dotnet .packages artifacts "artifacts/bin/redist/$BUILD_CONFIG/dotnet" 2>/dev/null || true
+          echo "=== Top 15 largest package folders in .packages ==="
+          du -sm .packages/* 2>/dev/null | sort -rn | head -n 15 || true
+          echo "=== Cache hit status ==="
+          echo "dotnet cache-hit:   ${{ steps.cache-dotnet.outputs.cache-hit }}"
+          echo "packages cache-hit: ${{ steps.cache-packages.outputs.cache-hit }}"
+
+      - name: Save .dotnet cache
+        if: steps.cache-dotnet.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .dotnet
+          key: exp1-lean-dotnet-${{ runner.os }}-${{ hashFiles('global.json') }}
+
+      - name: Save .packages cache
+        if: steps.cache-packages.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .packages
+          key: exp1-lean-packages-${{ runner.os }}-${{ hashFiles('global.json', 'eng/Versions.props', 'eng/Version.Details.props', 'eng/ManualVersions.props', 'Directory.Packages.props', 'NuGet.config') }}
