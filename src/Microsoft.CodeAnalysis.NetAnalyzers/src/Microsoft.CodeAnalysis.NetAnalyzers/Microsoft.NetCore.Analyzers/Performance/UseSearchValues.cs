@@ -5,7 +5,6 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
-using System.Threading;
 using Analyzer.Utilities;
 using Analyzer.Utilities.Extensions;
 using Microsoft.CodeAnalysis;
@@ -42,9 +41,6 @@ namespace Microsoft.NetCore.Analyzers.Performance
         protected abstract bool IsConstantByteOrCharArrayCreationSyntax(SemanticModel semanticModel, SyntaxNode syntax, out int length);
 
         protected abstract bool ArrayFieldUsesAreLikelyReadOnly(SyntaxNode syntax);
-
-        protected virtual bool ArrayFieldUsesAreLikelyReadOnly(IFieldSymbol field, SyntaxNode syntax, CancellationToken cancellationToken)
-            => ArrayFieldUsesAreLikelyReadOnly(syntax);
 
         public override void Initialize(AnalysisContext context)
         {
@@ -87,8 +83,8 @@ namespace Microsoft.NetCore.Analyzers.Performance
             }
 
             if (isStringIndexOfAny
-                ? AreConstantValuesWorthReplacingForStringIndexOfAny(valuesArgument.Value, context.CancellationToken)
-                : AreConstantValuesWorthReplacing(valuesArgument.Value, readOnlySpanType, context.CancellationToken))
+                ? AreConstantValuesWorthReplacingForStringIndexOfAny(valuesArgument.Value)
+                : AreConstantValuesWorthReplacing(valuesArgument.Value, readOnlySpanType))
             {
                 context.ReportDiagnostic(valuesArgument.CreateDiagnostic(Rule));
             }
@@ -154,9 +150,9 @@ namespace Microsoft.NetCore.Analyzers.Performance
         // such that they will already be using dedicated vectorized paths.
         private const int MinLengthWorthReplacing = 6;
 
-        private bool AreConstantValuesWorthReplacingForStringIndexOfAny(IOperation argument, CancellationToken cancellationToken)
+        private bool AreConstantValuesWorthReplacingForStringIndexOfAny(IOperation argument)
         {
-            if (IsArrayCreationOrFieldReferenceOrToCharArrayInvocation(argument, out int length, cancellationToken))
+            if (IsArrayCreationOrFieldReferenceOrToCharArrayInvocation(argument, out int length))
             {
                 // If the existing expression will allocate on every call ("abc".ToCharArray() or new[] { ... }),
                 // we may want to replace it even if there are very few values.
@@ -168,7 +164,7 @@ namespace Microsoft.NetCore.Analyzers.Performance
             return false;
         }
 
-        private bool AreConstantValuesWorthReplacing(IOperation argument, INamedTypeSymbol readOnlySpanType, CancellationToken cancellationToken)
+        private bool AreConstantValuesWorthReplacing(IOperation argument, INamedTypeSymbol readOnlySpanType)
         {
             if (argument is IConversionOperation conversion)
             {
@@ -180,7 +176,7 @@ namespace Microsoft.NetCore.Analyzers.Performance
                     // text.IndexOfAny(ValuesLocalOrField)
                     return value.Length >= MinLengthWorthReplacing;
                 }
-                else if (IsArrayCreationOrFieldReferenceOrToCharArrayInvocation(conversion.Operand, out int length, cancellationToken))
+                else if (IsArrayCreationOrFieldReferenceOrToCharArrayInvocation(conversion.Operand, out int length))
                 {
                     // If the existing expression will allocate on every call ("abc".ToCharArray()),
                     // we may want to replace it even if there are very few values.
@@ -213,16 +209,15 @@ namespace Microsoft.NetCore.Analyzers.Performance
                     property.IsReadOnly &&
                     IsByteOrCharReadOnlySpan(property.Type, readOnlySpanType) &&
                     property.DeclaringSyntaxReferences is [var declaringSyntaxReference] &&
-                    declaringSyntaxReference.GetSyntax(cancellationToken) is { } syntax &&
-                    GetDeclarationSemanticModel(propertyReference.SemanticModel!, syntax) is { } semanticModel &&
-                    IsConstantByteOrCharReadOnlySpanPropertyDeclarationSyntax(semanticModel, syntax, out int length) &&
+                    declaringSyntaxReference.GetSyntax() is { } syntax &&
+                    IsConstantByteOrCharReadOnlySpanPropertyDeclarationSyntax(propertyReference.SemanticModel!, syntax, out int length) &&
                     length >= MinLengthWorthReplacing;
             }
 
             return false;
         }
 
-        private bool IsArrayCreationOrFieldReferenceOrToCharArrayInvocation(IOperation argument, out int length, CancellationToken cancellationToken)
+        private bool IsArrayCreationOrFieldReferenceOrToCharArrayInvocation(IOperation argument, out int length)
         {
             if (argument is IArrayCreationOperation arrayCreation)
             {
@@ -235,7 +230,7 @@ namespace Microsoft.NetCore.Analyzers.Performance
                 // readonly char[] Values = "abc".ToCharArray();
                 // readonly char[] Values = ConstString.ToCharArray();
                 // text.IndexOfAny(Values)
-                return IsConstantByteOrCharSZArrayFieldReference(fieldReference, out length, cancellationToken);
+                return IsConstantByteOrCharSZArrayFieldReference(fieldReference, out length);
             }
             else if (argument is IInvocationOperation invocation)
             {
@@ -279,37 +274,22 @@ namespace Microsoft.NetCore.Analyzers.Performance
             return false;
         }
 
-        private bool IsConstantByteOrCharSZArrayFieldReference(IFieldReferenceOperation fieldReference, out int length, CancellationToken cancellationToken)
+        private bool IsConstantByteOrCharSZArrayFieldReference(IFieldReferenceOperation fieldReference, out int length)
         {
             if (fieldReference.Field is { } field &&
                 field.IsReadOnly &&
                 field.DeclaredAccessibility is Accessibility.NotApplicable or Accessibility.Private &&
                 IsByteOrCharSZArray(field.Type) &&
                 field.DeclaringSyntaxReferences is [var declaringSyntaxReference] &&
-                declaringSyntaxReference.GetSyntax(cancellationToken) is { } syntax &&
-                GetDeclarationSemanticModel(fieldReference.SemanticModel!, syntax) is { } semanticModel &&
-                IsConstantByteOrCharArrayVariableDeclaratorSyntax(semanticModel, syntax, out length) &&
-                ArrayFieldUsesAreLikelyReadOnly(field, syntax, cancellationToken))
+                declaringSyntaxReference.GetSyntax() is { } syntax &&
+                IsConstantByteOrCharArrayVariableDeclaratorSyntax(fieldReference.SemanticModel!, syntax, out length) &&
+                ArrayFieldUsesAreLikelyReadOnly(syntax))
             {
                 return true;
             }
 
             length = 0;
             return false;
-        }
-
-        private static SemanticModel? GetDeclarationSemanticModel(SemanticModel semanticModel, SyntaxNode declaration)
-        {
-            if (semanticModel.SyntaxTree == declaration.SyntaxTree)
-            {
-                return semanticModel;
-            }
-
-#pragma warning disable RS1030 // A declaration in another file requires its own semantic model.
-            return semanticModel.Compilation.ContainsSyntaxTree(declaration.SyntaxTree)
-                ? semanticModel.Compilation.GetSemanticModel(declaration.SyntaxTree)
-                : null;
-#pragma warning restore RS1030
         }
 
         private bool IsConstantByteOrCharSZArrayCreation(IArrayCreationOperation arrayCreation, out int length)

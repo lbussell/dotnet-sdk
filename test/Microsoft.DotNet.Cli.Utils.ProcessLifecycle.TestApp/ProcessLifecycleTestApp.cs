@@ -22,50 +22,41 @@ public static partial class ProcessLifecycleTestApp
             return 0;
         }
 
-        ProcessLifecycleTestMode childMode = Enum.Parse<ProcessLifecycleTestMode>(args[0]);
+        string childMode = args[0];
         string markerPath = args[1];
 
-        if (childMode == ProcessLifecycleTestMode.CooperativeApp)
+        if (childMode == "cooperative-app")
         {
             WaitForFile(markerPath + ".cancelled");
             return 3;
         }
 
-        if (childMode == ProcessLifecycleTestMode.LifecycleReaperParent)
+        if (childMode == "lifecycle-reaper-parent")
         {
             using IDisposable lifecycle = ProcessLifecycle.Initialize();
             RunReaperParent(args, markerPath, childMode);
             return 0;
         }
 
-        if (childMode == ProcessLifecycleTestMode.LifecycleCommandParent)
-        {
-            using IDisposable lifecycle = ProcessLifecycle.Initialize();
-            return RunCommandParent(args, markerPath);
-        }
-
-        if (childMode is ProcessLifecycleTestMode.ReaperParent or ProcessLifecycleTestMode.UncooperativeReaperParent)
+        if (childMode is "reaper-parent" or "uncooperative-reaper-parent")
         {
             RunReaperParent(args, markerPath, childMode);
             return 0;
         }
 
-        if (childMode is ProcessLifecycleTestMode.SignalChild or ProcessLifecycleTestMode.DelayedSignalChild)
+        if (childMode == "signal-child")
         {
-            // A delay longer than Command's termination polling interval exposes any premature kill.
-            RunSignalChild(
-                markerPath,
-                childMode == ProcessLifecycleTestMode.DelayedSignalChild ? TimeSpan.FromMilliseconds(250) : TimeSpan.Zero);
+            RunSignalChild(markerPath);
             return 0;
         }
 
-        if (childMode == ProcessLifecycleTestMode.IgnoringSignalChild)
+        if (childMode == "ignoring-signal-child")
         {
             RunIgnoringSignalChild(markerPath);
             return 0;
         }
 
-        if (childMode == ProcessLifecycleTestMode.IgnoringCancellationChild)
+        if (childMode == "ignoring-cancellation-child")
         {
             RunIgnoringCancellationChild(markerPath);
             return 0;
@@ -94,7 +85,7 @@ public static partial class ProcessLifecycleTestApp
 
         using IDisposable processLifecycle = ProcessLifecycle.Initialize();
         CancellationToken cancellationToken = ProcessLifecycle.CancellationToken;
-        if (childMode is ProcessLifecycleTestMode.MtpLifecycle or ProcessLifecycleTestMode.MtpSigTermLifecycle)
+        if (childMode is "mtp-lifecycle" or "mtp-sigterm-lifecycle")
         {
             using IDisposable cancellationTimeout =
                 ProcessLifecycle.OverrideSoftCancellationTimeout(Timeout.InfiniteTimeSpan);
@@ -105,9 +96,9 @@ public static partial class ProcessLifecycleTestApp
                 forcefulCancellationToken: ProcessLifecycle.ForcefulCancellationToken);
             using Process testApplication = CreateChildProcess(
                 args,
-                childMode == ProcessLifecycleTestMode.MtpSigTermLifecycle
-                    ? ProcessLifecycleTestMode.SignalChild
-                    : ProcessLifecycleTestMode.IgnoringCancellationChild);
+                childMode == "mtp-sigterm-lifecycle"
+                    ? "signal-child"
+                    : "ignoring-cancellation-child");
             if (ctrlC.StartAndRegister(() =>
             {
                 testApplication.Start();
@@ -123,7 +114,7 @@ public static partial class ProcessLifecycleTestApp
             Thread.Sleep(Timeout.Infinite);
         }
 
-        if (childMode == ProcessLifecycleTestMode.MSBuildExternal)
+        if (childMode == "msbuild-external")
         {
             var forwardingApp = new MSBuildForwardingApp([], args[6], CommandServices.CreateDefault());
             forwardingApp.EnvironmentVariable("TEST_MARKER_PATH", markerPath);
@@ -139,40 +130,39 @@ public static partial class ProcessLifecycleTestApp
             }
         }
 
-        using CancellationTokenRegistration registration =
-            childMode is ProcessLifecycleTestMode.Uncooperative or ProcessLifecycleTestMode.Repeated
-                ? cancellationToken.Register(() => WriteMarker(markerPath, "signal-cancelled"))
-                : default;
+        using CancellationTokenRegistration registration = childMode is "uncooperative" or "repeated"
+            ? cancellationToken.Register(() => WriteMarker(markerPath, "signal-cancelled"))
+            : default;
         // Cooperative cancellation tests must not race the automatic shutdown deadline on busy workers.
-        using IDisposable? cooperativeTimeout = childMode == ProcessLifecycleTestMode.Cooperative
+        using IDisposable? cooperativeTimeout = childMode == "cooperative"
             ? ProcessLifecycle.OverrideSoftCancellationTimeout(Timeout.InfiniteTimeSpan)
             : null;
 
-        if (childMode is not (ProcessLifecycleTestMode.SignalOwningChild or ProcessLifecycleTestMode.BlockedBeforeAppStart))
+        if (childMode is not ("signal-owning-child" or "blocked-before-app-start"))
         {
             WriteMarker(markerPath, "ready");
         }
 
-        if (childMode == ProcessLifecycleTestMode.Repeated)
+        if (childMode == "repeated")
         {
             using IDisposable softCancellationTimeout =
                 ProcessLifecycle.OverrideSoftCancellationTimeout(Timeout.InfiniteTimeSpan);
             Thread.Sleep(Timeout.Infinite);
         }
 
-        if (childMode == ProcessLifecycleTestMode.Uncooperative)
+        if (childMode == "uncooperative")
         {
             Thread.Sleep(Timeout.Infinite);
         }
 
-        if (childMode == ProcessLifecycleTestMode.ForcefulCooperative)
+        if (childMode == "forceful-cooperative")
         {
             ProcessLifecycle.ForcefulCancellationToken.WaitHandle.WaitOne();
             WriteMarker(markerPath, "forceful-cancelled");
             return GetSignalExitCode(cancellationToken);
         }
 
-        if (childMode == ProcessLifecycleTestMode.ExtendedGrace)
+        if (childMode == "extended-grace")
         {
             cancellationToken.WaitHandle.WaitOne();
             using IDisposable softCancellationTimeout =
@@ -183,17 +173,17 @@ public static partial class ProcessLifecycleTestApp
             return GetSignalExitCode(cancellationToken);
         }
 
-        if (childMode == ProcessLifecycleTestMode.BlockedBeforeAppStart)
+        if (childMode == "blocked-before-app-start")
         {
             CommandLoggingContext.SetVerbose(true);
             Reporter.SetVerbose(new BlockingReporter(markerPath));
-            using Process app = CreateChildProcess(args, ProcessLifecycleTestMode.CooperativeApp);
+            using Process app = CreateChildProcess(args, "cooperative-app");
             return new Command(app).ExecuteSignalOwningChildProcess(cancellationToken).ExitCode;
         }
 
-        if (childMode == ProcessLifecycleTestMode.SignalOwningChild)
+        if (childMode == "signal-owning-child")
         {
-            using Process app = CreateChildProcess(args, ProcessLifecycleTestMode.CooperativeApp);
+            using Process app = CreateChildProcess(args, "cooperative-app");
             using CancellationTokenRegistration appCancellation =
                 cancellationToken.Register(() => File.WriteAllText(markerPath + ".cancelled", ""));
             var result = new Command(app).ExecuteSignalOwningChildProcess(
@@ -235,13 +225,13 @@ public static partial class ProcessLifecycleTestApp
         public void WriteLine(string format, params object?[] args) => Write(format);
     }
 
-    private static void RunReaperParent(string[] args, string markerPath, ProcessLifecycleTestMode childMode)
+    private static void RunReaperParent(string[] args, string markerPath, string childMode)
     {
         using Process signalChild = CreateChildProcess(
             args,
-            childMode is ProcessLifecycleTestMode.ReaperParent or ProcessLifecycleTestMode.LifecycleReaperParent
-                ? ProcessLifecycleTestMode.SignalChild
-                : ProcessLifecycleTestMode.IgnoringSignalChild);
+            childMode is "reaper-parent" or "lifecycle-reaper-parent"
+                ? "signal-child"
+                : "ignoring-signal-child");
         using ProcessReaper reaper = ProcessReaper.Create(signalChild);
 
         signalChild.Start();
@@ -251,27 +241,7 @@ public static partial class ProcessLifecycleTestApp
         Thread.Sleep(Timeout.Infinite);
     }
 
-    private static int RunCommandParent(string[] args, string markerPath)
-    {
-        using Process signalChild = CreateChildProcess(args, ProcessLifecycleTestMode.DelayedSignalChild);
-        try
-        {
-            return new Command(signalChild).Execute(
-                _ =>
-                {
-                    WaitForMarker(markerPath, "grandchild-ready");
-                    File.WriteAllText(markerPath, "reaper-ready");
-                },
-                ProcessLifecycle.CancellationToken).ExitCode;
-        }
-        catch (OperationCanceledException) when (
-            ProcessLifecycle.TryGetSignalExitCode(ProcessLifecycle.CancellationToken, out int exitCode))
-        {
-            return exitCode;
-        }
-    }
-
-    private static Process CreateChildProcess(string[] args, ProcessLifecycleTestMode childMode)
+    private static Process CreateChildProcess(string[] args, string childMode)
     {
         ProcessStartInfo startInfo = new(args[2])
         {
@@ -285,7 +255,7 @@ public static partial class ProcessLifecycleTestApp
         startInfo.ArgumentList.Add("--depsfile");
         startInfo.ArgumentList.Add(args[5]);
         startInfo.ArgumentList.Add(args[3]);
-        startInfo.ArgumentList.Add(childMode.ToString());
+        startInfo.ArgumentList.Add(childMode);
         startInfo.ArgumentList.Add(args[1]);
         startInfo.ArgumentList.Add(args[2]);
         startInfo.ArgumentList.Add(args[3]);
@@ -312,14 +282,13 @@ public static partial class ProcessLifecycleTestApp
         Thread.Sleep(Timeout.Infinite);
     }
 
-    private static void RunSignalChild(string markerPath, TimeSpan handlerDelay)
+    private static void RunSignalChild(string markerPath)
     {
         using PosixSignalRegistration registration = PosixSignalRegistration.Create(
             PosixSignal.SIGTERM,
             context =>
             {
                 context.Cancel = true;
-                Thread.Sleep(handlerDelay);
                 WriteMarker(markerPath, "forwarded");
                 Environment.Exit(43);
             });
