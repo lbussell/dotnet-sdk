@@ -1,0 +1,881 @@
+name: "Exp v2: Linux PR Incremental Build + Delta Fan-Out"
+
+on:
+  workflow_dispatch:
+    inputs:
+      fanout:
+        description: "Fan out tests across slim test-base runners via pr-delta.tar.zst"
+        type: boolean
+        default: false
+      shard_count:
+        description: "Number of parallel test shards when fanout=true"
+        type: number
+        default: 8
+      test_project:
+        description: "Override test project csproj path (empty = auto-detect from git diff)"
+        type: string
+        default: ""
+      nuget_mode:
+        description: "Test NuGet mode: hybrid (local frozen + Helix public) or offline (local frozen only)"
+        type: string
+        default: "hybrid"
+      expected_test:
+        description: "Optional test method name that MUST execute and pass"
+        type: string
+        default: ""
+  push:
+    branches:
+      - 'exp/gha-v2-linux-fanout'
+
+env:
+  DOTNET_CLI_TELEMETRY_SESSIONID: gha-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+  EXP_SOURCE_REVISION_ID: '0000000000000000000000000000000000000000'
+  DOTNET_NOLOGO: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+  DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: '0'
+  DOTNET_SYSTEM_NET_SECURITY_NOREVOCATIONCHECKBYDEFAULT: 'true'
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[run-pr]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    container:
+      image: ghcr.io/lbussell/dotnet-sdk-v2-build:linux-x64
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    env:
+      DOTNET_ROOT: /opt/sdk-cache/dotnet
+      DOTNET_INSTALL_DIR: /opt/sdk-cache/dotnet
+      DOTNET_GLOBAL_INSTALL_DIR: /opt/sdk-cache/dotnet
+      DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR: /opt/sdk-cache/dotnet
+      NUGET_PACKAGES: /opt/sdk-cache/packages/
+    outputs:
+      run_fanout: ${{ steps.config.outputs.fanout }}
+      shard_matrix: ${{ steps.delta.outputs.shard_matrix }}
+      test_dll_rel: ${{ steps.delta.outputs.test_dll_rel }}
+      nuget_mode: ${{ steps.config.outputs.nuget_mode }}
+      expected_test: ${{ steps.config.outputs.expected_test }}
+      total_discovered_tests: ${{ steps.delta.outputs.total_discovered_tests }}
+      total_discovered_classes: ${{ steps.delta.outputs.total_discovered_classes }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+
+      - name: Resolve run configuration
+        id: config
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+
+          event = os.environ["GITHUB_EVENT_NAME"]
+          msg = os.environ.get("HEAD_COMMIT_MSG", "")
+
+          if event == "workflow_dispatch":
+              fanout = os.environ.get("IN_FANOUT", "false").lower() == "true"
+              shards = int(os.environ.get("IN_SHARDS", "8") or "8")
+              test_proj = os.environ.get("IN_TEST_PROJ", "").strip()
+              nuget_mode = os.environ.get("IN_NUGET_MODE", "hybrid").strip() or "hybrid"
+              expected_test = os.environ.get("IN_EXPECTED_TEST", "").strip()
+          else:
+              fanout = "[fanout]" in msg
+              m_shards = re.search(r"\[shards=(\d+)\]", msg)
+              shards = int(m_shards.group(1)) if m_shards else 8
+              m_test = re.search(r"\[test=([^\]]+)\]", msg)
+              test_proj = m_test.group(1).strip() if m_test else ""
+              m_nuget = re.search(r"\[nuget=([^\]]+)\]", msg)
+              nuget_mode = m_nuget.group(1).strip() if m_nuget else "hybrid"
+              m_expect = re.search(r"\[expect=([^\]]+)\]", msg)
+              expected_test = m_expect.group(1).strip() if m_expect else ""
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"fanout={'true' if fanout else 'false'}\n")
+              out.write(f"shard_count={shards}\n")
+              out.write(f"test_project={test_proj}\n")
+              out.write(f"nuget_mode={nuget_mode}\n")
+              out.write(f"expected_test={expected_test}\n")
+
+          print(f"Config: fanout={fanout}, shard_count={shards}, test_project='{test_proj}', nuget_mode='{nuget_mode}', expected_test='{expected_test}'")
+          PY
+        env:
+          HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
+          IN_FANOUT: ${{ inputs.fanout }}
+          IN_SHARDS: ${{ inputs.shard_count }}
+          IN_TEST_PROJ: ${{ inputs.test_project }}
+          IN_NUGET_MODE: ${{ inputs.nuget_mode }}
+          IN_EXPECTED_TEST: ${{ inputs.expected_test }}
+
+      - name: Link pre-baked cache and restore mtimes against base-meta
+        id: mtime
+        run: |
+          set -euo pipefail
+          T0=$(date +%s%3N)
+          echo "Workspace: $PWD"
+          ln -s /opt/sdk-cache/dotnet "$PWD/.dotnet"
+          ln -s /opt/sdk-cache/artifacts "$PWD/artifacts"
+
+          python3 - <<'PY'
+          import json, os, subprocess, time
+
+          t0 = time.perf_counter()
+          with open("/opt/sdk-cache/base-meta/base-state.json", "r", encoding="utf-8") as f:
+              state = json.load(f)
+          base_sha = state["base_sha"]
+          base_epoch = int(state["base_epoch"])
+          head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+
+          # Verify OCI tar preserved output mtimes
+          sample = state.get("sample_output_file")
+          if sample and os.path.exists(sample["path"]):
+              actual_ns = os.stat(sample["path"]).st_mtime_ns
+              print(f"[mtime-check] {sample['path']}: saved={sample['mtime_ns']} actual={actual_ns} delta_s={(actual_ns - sample['mtime_ns'])/1e9:.3f}")
+
+          # Verify base_sha exists in local clone
+          subprocess.check_call(["git", "cat-file", "-e", f"{base_sha}^{{commit}}"])
+
+          diff_raw = subprocess.check_output(["git", "diff", "--name-only", "-z", "--diff-filter=ACMRT", f"{base_sha}..HEAD"])
+          changed = {p.decode("utf-8", errors="surrogateescape") for p in diff_raw.split(b"\0") if p}
+          del_raw = subprocess.check_output(["git", "diff", "--name-only", "-z", "--diff-filter=D", f"{base_sha}..HEAD"])
+          deleted = [p.decode("utf-8", errors="surrogateescape") for p in del_raw.split(b"\0") if p]
+
+          tracked_raw = subprocess.check_output(["git", "ls-files", "-z"])
+          tracked = [p.decode("utf-8", errors="surrogateescape") for p in tracked_raw.split(b"\0") if p]
+
+          now_ts = time.time()
+          reset_count = 0
+          kept_changed = []
+          for rel in tracked:
+              if not os.path.exists(rel) or os.path.islink(rel):
+                  continue
+              if rel in changed:
+                  os.utime(rel, (now_ts, now_ts))
+                  kept_changed.append(rel)
+              else:
+                  os.utime(rel, (base_epoch, base_epoch))
+                  reset_count += 1
+
+          dt_ms = (time.perf_counter() - t0) * 1000
+          print(f"[mtime] base_sha={base_sha[:10]} -> HEAD={head_sha[:10]} in {dt_ms:.1f}ms")
+          print(f"[mtime] Reset {reset_count} untouched files to base_epoch={base_epoch}; kept {len(kept_changed)} changed (+{len(deleted)} deleted)")
+          for c in sorted(kept_changed):
+              print(f"  changed: {c}")
+          for d in sorted(deleted):
+              print(f"  deleted: {d}")
+
+          # Auto-detect whether src/ changed and which test projects changed
+          all_diff = sorted(changed | set(deleted))
+          src_changed = any(f.startswith("src/") for f in all_diff)
+          needs_restore = any(
+              f.endswith((".csproj", ".fsproj", ".vbproj", "Directory.Packages.props", "Versions.props", "Version.Details.props", "global.json"))
+              for f in all_diff
+          )
+
+          # Map changed test files to owning test projects
+          with open("/opt/sdk-cache/base-meta/test-dlls.json", "r", encoding="utf-8") as f:
+              known_tests = json.load(f)
+
+          changed_test_projs = set()
+          for f in all_diff:
+              if not f.startswith("test/"):
+                  continue
+              d = os.path.dirname(f)
+              while d and d != "test":
+                  if os.path.isdir(d):
+                      csprojs = [x for x in os.listdir(d) if x.endswith(".csproj")]
+                      if csprojs:
+                          for c in csprojs:
+                              cand = os.path.join(d, c)
+                              if cand in known_tests:
+                                  changed_test_projs.add(cand)
+                          break
+                  d = os.path.dirname(d)
+
+          override = os.environ.get("OVERRIDE_TEST_PROJECT", "").strip()
+          if override:
+              changed_test_projs.add(override)
+          if not changed_test_projs:
+              changed_test_projs.add("test/dotnet.Tests/dotnet.Tests.csproj")
+
+          primary_test = override if override else sorted(changed_test_projs)[0]
+          with open("/tmp/changed-files.txt", "w", encoding="utf-8") as f:
+              f.write("\n".join(all_diff) + "\n")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"base_sha={base_sha}\n")
+              out.write(f"src_changed={'true' if src_changed else 'false'}\n")
+              out.write(f"needs_restore={'true' if needs_restore else 'false'}\n")
+              out.write(f"test_projects={';'.join(sorted(changed_test_projs))}\n")
+              out.write(f"primary_test={primary_test}\n")
+
+          print(f"Detected: src_changed={src_changed}, needs_restore={needs_restore}, test_projects={sorted(changed_test_projs)}, primary_test={primary_test}")
+          PY
+        env:
+          OVERRIDE_TEST_PROJECT: ${{ steps.config.outputs.test_project }}
+
+      - name: Genuine MSBuild incremental build (/graph --no-restore, analyzers ON)
+        id: msbuild
+        run: |
+          set -euo pipefail
+          export PATH="/opt/sdk-cache/dotnet:${PATH}"
+          T0=$(date +%s%3N)
+
+          RESTORE_FLAG="--no-restore"
+          if [ "${{ steps.mtime.outputs.needs_restore }}" = "true" ]; then
+            echo "Project/package manifest changed -> allowing restore"
+            RESTORE_FLAG=""
+          fi
+
+          BUILD_PROPS=(
+            ${RESTORE_FLAG}
+            -c Debug
+            /graph
+            /m
+            /nr:false
+            /nologo
+            /tl:off
+            /v:minimal
+            /clp:Summary\;PerformanceSummary
+            /warnaserror
+            "/warnnotaserror:NU1901;NU1902;NU1903;NU1904"
+            '/p:AdditionalWarningsNotAsErrors=NU1901%3BNU1902%3BNU1903%3BNU1904'
+            /p:SkipUsingCrossgen=true
+            /p:SkipBuildingInstallers=true
+            /p:SkipBuildingArchives=true
+            /p:_ShouldPublishDotnetAot=false
+            /p:EnableSourceControlManagerQueries=false
+            /p:EnableSourceLink=false
+            "/p:SourceRevisionId=${EXP_SOURCE_REVISION_ID}"
+            /p:ContinuousIntegrationBuild=false
+            /p:TreatWarningsAsErrors=true
+            "/p:RepoRoot=${PWD}/"
+          )
+
+          if [ "${{ steps.mtime.outputs.src_changed }}" = "true" ]; then
+            RT0=$(date +%s%3N)
+            echo "=== Incremental build: src/Layout/redist/redist.csproj ==="
+            ./.dotnet/dotnet build src/Layout/redist/redist.csproj "${BUILD_PROPS[@]}" \
+              "/flp1:logfile=/tmp/pr-redist.log;verbosity=normal;PerformanceSummary"
+            RT1=$(date +%s%3N)
+            echo "redist.csproj incremental build wall: $(( (RT1 - RT0) / 1000 )).$(printf '%03d' $(( (RT1 - RT0) % 1000 )))s"
+          fi
+
+          IFS=';' read -ra TEST_PROJS <<< "${{ steps.mtime.outputs.test_projects }}"
+          for tp in "${TEST_PROJS[@]}"; do
+            TT0=$(date +%s%3N)
+            echo "=== Incremental build: $tp ==="
+            ./.dotnet/dotnet build "$tp" "${BUILD_PROPS[@]}" \
+              "/flp1:logfile=/tmp/pr-test-$(basename "$tp" .csproj).log;verbosity=normal;PerformanceSummary"
+            TT1=$(date +%s%3N)
+            echo "$tp incremental build wall: $(( (TT1 - TT0) / 1000 )).$(printf '%03d' $(( (TT1 - TT0) % 1000 )))s"
+          done
+
+          T1=$(date +%s%3N)
+          echo "TOTAL incremental build wall: $(( (T1 - T0) / 1000 )).$(printf '%03d' $(( (T1 - T0) % 1000 )))s"
+
+          # Analyze CoreCompile skipped vs compiled across MSBuild logs
+          python3 - <<'PY'
+          import glob, re
+
+          for log_path in sorted(glob.glob("/tmp/pr-*.log")):
+              with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                  text = f.read()
+              skipped = len(re.findall(r'Skipping target "CoreCompile" because all output files are up-to-date', text))
+              compiled = []
+              for line in text.splitlines():
+                  m = re.search(r"/out:(\S+\.(?:dll|exe))", line)
+                  if m and ("csc.dll" in line or "vbc.dll" in line):
+                      compiled.append(m.group(1))
+              print(f"=== MSBuild Analysis: {log_path} ===")
+              print(f"  CoreCompile compiled: {len(compiled)}  |  CoreCompile skipped (up-to-date): {skipped}")
+              for c in sorted(set(compiled)):
+                  print(f"    compiled: {c}")
+              idx = text.rfind("Target Performance Summary:")
+              if idx != -1:
+                  rows = [s for s in text[idx:].splitlines()[1:] if re.match(r"^\s*\d+\s+ms\s+", s)]
+                  print("  Top 8 slowest targets:")
+                  for r in rows[-8:]:
+                      print("   ", r)
+          PY
+
+      - name: Compute binary delta vs base-meta and partition test shards
+        id: delta
+        run: |
+          set -euo pipefail
+          T0=$(date +%s%3N)
+          mkdir -p /tmp/pr-delta
+
+          python3 - <<'PY'
+          import hashlib, json, os, re, subprocess, time
+
+          t0 = time.perf_counter()
+          cache_root = "/opt/sdk-cache"
+          bin_root = os.path.join(cache_root, "artifacts", "bin")
+
+          # Load base manifest
+          base_manifest = {}
+          with open("/opt/sdk-cache/base-meta/bin-manifest.tsv", "r", encoding="utf-8") as f:
+              for line in f:
+                  parts = line.rstrip("\n").split("\t")
+                  if len(parts) == 4:
+                      base_manifest[parts[0]] = (int(parts[1]), int(parts[2]), parts[3])
+
+          # Walk current test-base binary subtrees
+          current_files = {}
+
+          def scan_tree(rel_subpath):
+              src_dir = os.path.join(bin_root, rel_subpath)
+              if not os.path.isdir(src_dir):
+                  return
+              for dp, dirs, files in os.walk(src_dir):
+                  dirs.sort()
+                  files.sort()
+                  for fn in files:
+                      full = os.path.join(dp, fn)
+                      rel = os.path.relpath(full, cache_root)
+                      current_files[rel] = full
+
+          redist_debug = os.path.join(bin_root, "redist", "Debug")
+          for entry in sorted(os.listdir(redist_debug)):
+              if entry == "dotnet-installer" or entry.startswith("net"):
+                  continue
+              p = os.path.join(redist_debug, entry)
+              if os.path.isdir(p):
+                  scan_tree(os.path.join("redist", "Debug", entry))
+              elif os.path.isfile(p) or os.path.islink(p):
+                  current_files[os.path.relpath(p, cache_root)] = p
+
+          with open("/opt/sdk-cache/base-meta/test-dlls.json", "r", encoding="utf-8") as f:
+              test_dlls = json.load(f)
+          extra_roots = set()
+          for rel_dll in test_dlls.values():
+              parts = rel_dll.split("/")
+              if len(parts) >= 3 and parts[0] == "artifacts" and parts[1] == "bin" and parts[2] != "redist":
+                  extra_roots.add(parts[2])
+          for sub in sorted(extra_roots):
+              scan_tree(sub)
+
+          changed_rels = []
+          stat_skipped = 0
+          hash_checked = 0
+          hash_same = 0
+          raw_delta_bytes = 0
+
+          for rel, full in sorted(current_files.items()):
+              st = os.lstat(full)
+              prev = base_manifest.get(rel)
+              if os.path.islink(full):
+                  cur_h = "SYMLINK:" + os.readlink(full)
+                  if prev is None or prev[2] != cur_h:
+                      changed_rels.append(rel)
+                  else:
+                      stat_skipped += 1
+                  continue
+
+              if prev is not None and prev[0] == st.st_size and prev[1] == st.st_mtime_ns:
+                  stat_skipped += 1
+                  continue
+
+              hash_checked += 1
+              hasher = hashlib.sha256()
+              with open(full, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      hasher.update(chunk)
+              cur_h = hasher.hexdigest()
+              if prev is not None and prev[2] == cur_h:
+                  hash_same += 1
+                  continue
+
+              changed_rels.append(rel)
+              raw_delta_bytes += st.st_size
+
+          deleted_rels = sorted(set(base_manifest.keys()) - set(current_files.keys()))
+
+          # Also include any PR changes to TestAssets / template_feed / eng/Versions*.props for zero-checkout test shards
+          extra_exec_files = []
+          with open("/tmp/changed-files.txt", "r", encoding="utf-8") as f:
+              git_changed = [x.strip() for x in f if x.strip()]
+          for gf in git_changed:
+              dst_rel = None
+              if gf.startswith("test/TestAssets/"):
+                  dst_rel = "TestExecutionDirectoryFiles/TestAssets/" + gf[len("test/TestAssets/"):]
+              elif gf.startswith("template_feed/"):
+                  dst_rel = "TestExecutionDirectoryFiles/template_feed/" + gf[len("template_feed/"):]
+              elif gf in ("eng/Versions.props", "eng/Version.Details.props", "eng/ManualVersions.props", "testAsset.props"):
+                  dst_rel = "TestExecutionDirectoryFiles/" + gf
+              if dst_rel:
+                  if os.path.isfile(gf):
+                      target_in_cache = os.path.join(cache_root, dst_rel)
+                      os.makedirs(os.path.dirname(target_in_cache), exist_ok=True)
+                      with open(gf, "rb") as src_f, open(target_in_cache, "wb") as dst_f:
+                          data = src_f.read()
+                          dst_f.write(data)
+                          raw_delta_bytes += len(data)
+                      extra_exec_files.append(dst_rel)
+                  else:
+                      deleted_rels.append(dst_rel)
+
+          all_pack_rels = sorted(set(changed_rels + extra_exec_files))
+          dt_delta = (time.perf_counter() - t0) * 1000
+          print(f"[delta] Scanned {len(current_files)} files in {dt_delta:.1f}ms (stat_skipped={stat_skipped}, hash_checked={hash_checked}, hash_same={hash_same})")
+          print(f"[delta] Changed/new files: {len(all_pack_rels)} ({raw_delta_bytes/1024/1024:.2f} MB uncompressed), deleted: {len(deleted_rels)}")
+          for r in all_pack_rels[:40]:
+              sz = os.path.getsize(os.path.join(cache_root, r)) if os.path.isfile(os.path.join(cache_root, r)) else 0
+              print(f"  + {r} ({sz/1024:.1f} KB)")
+          if len(all_pack_rels) > 40:
+              print(f"  ... ({len(all_pack_rels) - 40} more files)")
+
+          # Resolve primary test DLL
+          primary_test = os.environ["PRIMARY_TEST"]
+          test_dll_rel = test_dlls[primary_test]
+          test_dll_abs = os.path.join(cache_root, test_dll_rel)
+
+          # Discover all test classes via System.Reflection.Metadata (exact AssemblyScheduler.cs logic)
+          # and get authoritative test count via MTP --list-tests
+          shard_count = int(os.environ["SHARD_COUNT"])
+          fanout = os.environ["FANOUT"] == "true"
+
+          total_discovered_tests = 0
+          total_discovered_classes = 0
+          shard_matrix = []
+
+          if fanout:
+              t_disc = time.perf_counter()
+              built_dotnet = "/opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/dotnet"
+              env = os.environ.copy()
+              env["DOTNET_ROOT"] = "/opt/sdk-cache/artifacts/bin/redist/Debug/dotnet"
+              env["DOTNET_INSTALL_DIR"] = "/opt/sdk-cache/artifacts/bin/redist/Debug/dotnet"
+              env["DOTNET_MULTILEVEL_LOOKUP"] = "0"
+
+              # 1. Exact authoritative total test count from MTP --list-tests
+              list_out = subprocess.check_output(
+                  [built_dotnet, "exec", test_dll_abs, "--list-tests"],
+                  text=True,
+                  env=env,
+              )
+              m_found = re.search(r"found\s+(\d+)\s+test\(s\)", list_out)
+              total_discovered_tests = int(m_found.group(1)) if m_found else 0
+
+              # 2. Exact CLR test class discovery via shard-discover.dll (System.Reflection.Metadata)
+              cls_json = subprocess.check_output(
+                  ["/opt/sdk-cache/dotnet/dotnet", "/opt/sdk-cache/base-meta/shard-discover/shard-discover.dll", test_dll_abs],
+                  text=True,
+              )
+              discovered_items = json.loads(cls_json)
+              class_counts = {item["fullName"]: item["methodCount"] for item in discovered_items}
+              total_discovered_classes = len(class_counts)
+              assert total_discovered_classes > 0, "Failed to discover any test classes!"
+
+              # Weight classes so slow subprocess-heavy integration classes distribute evenly across shards
+              def class_weight(cls, count):
+                  w = float(count)
+                  if ".CommandTests.Test." in cls or ".CommandTests.Run." in cls:
+                      w *= 4.0
+                  elif ".CommandTests." in cls or ".CommandFactoryTests." in cls or "PackagedCommand" in cls:
+                      w *= 2.5
+                  return w
+
+              weighted = sorted(
+                  ((cls, cnt, class_weight(cls, cnt)) for cls, cnt in class_counts.items()),
+                  key=lambda x: (-x[2], -x[1], x[0]),
+              )
+
+              actual_shards = min(shard_count, total_discovered_classes)
+              buckets = [{"weight": 0.0, "tests": 0, "classes": []} for _ in range(actual_shards)]
+              for cls, cnt, w in weighted:
+                  best = min(range(actual_shards), key=lambda i: (buckets[i]["weight"], buckets[i]["tests"], i))
+                  buckets[best]["classes"].append(cls)
+                  buckets[best]["weight"] += w
+                  buckets[best]["tests"] += cnt
+
+              # Mathematical zero-miss / zero-overlap verification
+              assigned = [c for b in buckets for c in b["classes"]]
+              assert len(assigned) == total_discovered_classes, "Class count mismatch!"
+              assert len(set(assigned)) == total_discovered_classes, "Duplicate class assigned!"
+              assert set(assigned) == set(class_counts.keys()), "Missing class in shard partition!"
+
+              shards_payload = {
+                  "test_project": primary_test,
+                  "test_dll_rel": test_dll_rel,
+                  "total_discovered_tests": total_discovered_tests,
+                  "total_discovered_classes": total_discovered_classes,
+                  "shards": [],
+              }
+              for i, b in enumerate(buckets):
+                  # Exact Helix AssemblyScheduler.cs MSTest/MTP filter syntax: FullName1.|FullName2.
+                  filt = "|".join(f"{c}." for c in sorted(b["classes"]))
+                  shards_payload["shards"].append({
+                      "shard": i,
+                      "class_count": len(b["classes"]),
+                      "estimated_methods": b["tests"],
+                      "weight": round(b["weight"], 1),
+                      "filter": filt,
+                      "classes": sorted(b["classes"]),
+                  })
+              shard_matrix = list(range(actual_shards))
+
+              with open("/tmp/pr-delta/shards.json", "w", encoding="utf-8") as f:
+                  json.dump(shards_payload, f, indent=2)
+
+              print(f"[shards] Discovered {total_discovered_tests} MTP tests across {total_discovered_classes} CLR candidate classes in {(time.perf_counter()-t_disc):.2f}s -> {actual_shards} balanced shards (ZERO missing/overlap verified):")
+              for s in shards_payload["shards"]:
+                  print(f"  shard {s['shard']}: {s['class_count']} classes, {s['estimated_methods']} methods, weight={s['weight']}")
+
+          with open("/tmp/pr-delta/deleted-files.txt", "w", encoding="utf-8") as f:
+              f.write("\n".join(deleted_rels) + ("\n" if deleted_rels else ""))
+          with open("/tmp/pr-delta/pack-list.txt", "w", encoding="utf-8") as f:
+              f.write("\n".join(all_pack_rels) + ("\n" if all_pack_rels else ""))
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"test_dll_rel={test_dll_rel}\n")
+              out.write(f"shard_matrix={json.dumps(shard_matrix)}\n")
+              out.write(f"total_discovered_tests={total_discovered_tests}\n")
+              out.write(f"total_discovered_classes={total_discovered_classes}\n")
+          PY
+
+          # Pack pr-delta.tar.zst (even in fanout=false so we always report exact delta size!)
+          PT0=$(date +%s%3N)
+          if [ -s /tmp/pr-delta/pack-list.txt ]; then
+            tar -C /opt/sdk-cache -T /tmp/pr-delta/pack-list.txt -cf - | zstd -3 -T0 -o /tmp/pr-delta/pr-delta.tar.zst
+          else
+            tar -cf - -T /dev/null | zstd -3 -T0 -o /tmp/pr-delta/pr-delta.tar.zst
+          fi
+          PT1=$(date +%s%3N)
+          DELTA_BYTES=$(stat -c %s /tmp/pr-delta/pr-delta.tar.zst)
+          echo "Packed pr-delta.tar.zst: $(awk "BEGIN {printf \"%.2f MB\", $DELTA_BYTES/1024/1024}") ($DELTA_BYTES bytes) in $((PT1 - PT0))ms"
+        env:
+          PRIMARY_TEST: ${{ steps.mtime.outputs.primary_test }}
+          SHARD_COUNT: ${{ steps.config.outputs.shard_count }}
+          FANOUT: ${{ steps.config.outputs.fanout }}
+
+      - name: Upload tiny pr-delta artifact (fanout=true)
+        if: steps.config.outputs.fanout == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-delta
+          path: |
+            /tmp/pr-delta/pr-delta.tar.zst
+            /tmp/pr-delta/deleted-files.txt
+            /tmp/pr-delta/shards.json
+          compression-level: 0
+          retention-days: 1
+
+      - name: Run tests IN-PLACE inside build-base (fanout=false)
+        if: steps.config.outputs.fanout == 'false'
+        run: |
+          set -euo pipefail
+          T0=$(date +%s%3N)
+
+          TEST_EXEC="/tmp/sdk-test-exec"
+          RESULTS_DIR="/tmp/inplace-results"
+          rm -rf "$TEST_EXEC" "$RESULTS_DIR"
+          mkdir -p "$TEST_EXEC/.nuget" "$TEST_EXEC/vstest-artifacts" "$TEST_EXEC/.dotnet" "$RESULTS_DIR"
+          chmod 0700 "$TEST_EXEC/vstest-artifacts"
+          cp -a /opt/sdk-cache/test-exec-files/. "$TEST_EXEC/"
+          ln -s /opt/test-nuget "$TEST_EXEC/.nuget/packages"
+
+          NUGET_MODE="${{ steps.config.outputs.nuget_mode }}"
+          if [ "$NUGET_MODE" = "offline" ]; then
+            sed "s|__TEST_EXEC_DIR__|${TEST_EXEC}|g" /opt/sdk-cache/test-exec-files/NuGet.offline.config > "$TEST_EXEC/NuGet.config"
+          else
+            sed "s|__TEST_EXEC_DIR__|${TEST_EXEC}|g" /opt/sdk-cache/test-exec-files/NuGet.hybrid.config > "$TEST_EXEC/NuGet.config"
+          fi
+
+          BUILT_DOTNET_ROOT="/opt/sdk-cache/artifacts/bin/redist/Debug/dotnet"
+          export DOTNET_ROOT="$BUILT_DOTNET_ROOT"
+          export DOTNET_INSTALL_DIR="$BUILT_DOTNET_ROOT"
+          export DOTNET_CLI_HOME="$TEST_EXEC/.dotnet"
+          export DOTNET_SDK_TEST_EXECUTION_DIRECTORY="$TEST_EXEC"
+          export DOTNET_SDK_TEST_ASSETS_DIRECTORY="$TEST_EXEC/TestAssets"
+          export DOTNET_SDK_TEST_REPO_TEMPLATE_PACKAGES="$TEST_EXEC/template_feed"
+          export DOTNET_SDK_TEST_TEMPLATE_SAMPLES_DIR="$TEST_EXEC/TemplateSamples"
+          export VSTEST_ARTIFACTS_BASE_DIRECTORY="$TEST_EXEC/vstest-artifacts"
+          export NUGET_PACKAGES="/opt/test-nuget"
+          export DOTNET_MULTILEVEL_LOOKUP=0
+
+          "$BUILT_DOTNET_ROOT/dotnet" new --debug:ephemeral-hive >/dev/null || true
+
+          TEST_DLL="/opt/sdk-cache/${{ steps.delta.outputs.test_dll_rel }}"
+          echo "=== Running in-place tests: $TEST_DLL (nuget=$NUGET_MODE) ==="
+          "$BUILT_DOTNET_ROOT/dotnet" exec "$TEST_DLL" \
+            --report-trx \
+            --report-trx-filename inplace.trx \
+            --results-directory "$RESULTS_DIR"
+
+          T1=$(date +%s%3N)
+          echo "In-place test execution wall: $(( (T1 - T0) / 1000 )).$(printf '%03d' $(( (T1 - T0) % 1000 )))s"
+
+          python3 - "$RESULTS_DIR/inplace.trx" "${{ steps.config.outputs.expected_test }}" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          trx_path, expected = sys.argv[1], sys.argv[2]
+          root = ET.parse(trx_path).getroot()
+          ns = {'t': 'http://microsoft.com/schemas/VisualStudio/TeamTest/2010'}
+          c = root.find('.//t:Counters', ns)
+          print(f"TRX SUMMARY: total={c.attrib.get('total')} passed={c.attrib.get('passed')} failed={c.attrib.get('failed')} notExecuted={c.attrib.get('notExecuted')}")
+          names = [(r.attrib.get('testName', ''), r.attrib.get('outcome', '')) for r in root.findall('.//t:UnitTestResult', ns)]
+          if expected:
+              matched = [x for x in names if expected in x[0]]
+              print(f"Expected test '{expected}' matches: {matched}")
+              assert any(o == 'Passed' for _, o in matched), f"Expected test '{expected}' did not pass!"
+          assert int(c.attrib.get('failed', '0')) == 0, "Tests failed!"
+          PY
+
+  test:
+    needs: build
+    if: needs.build.outputs.run_fanout == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.build.outputs.shard_matrix) }}
+    defaults:
+      run:
+        shell: bash
+    container:
+      image: ghcr.io/lbussell/dotnet-sdk-v2-test:linux-x64
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Download pr-delta artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-delta
+          path: /tmp/pr-delta
+
+      - name: Overlay pr-delta.tar.zst onto /opt/sdk-test-base
+        run: |
+          set -euo pipefail
+          T0=$(date +%s%3N)
+          ls -lh /tmp/pr-delta/pr-delta.tar.zst
+
+          if [ -s /tmp/pr-delta/deleted-files.txt ]; then
+            while IFS= read -r rel; do
+              [ -n "$rel" ] && rm -f "/opt/sdk-test-base/$rel"
+            done < /tmp/pr-delta/deleted-files.txt
+          fi
+
+          zstd -d -c /tmp/pr-delta/pr-delta.tar.zst | tar -xf - -C /opt/sdk-test-base
+          T1=$(date +%s%3N)
+          echo "Overlay extracted in $((T1 - T0))ms"
+
+      - name: Run assigned test shard inside slim test-base (outside .git)
+        run: |
+          set -euo pipefail
+          SHARD="${{ matrix.shard }}"
+          NUGET_MODE="${{ needs.build.outputs.nuget_mode }}"
+          TEST_DLL="/opt/sdk-test-base/${{ needs.build.outputs.test_dll_rel }}"
+          EXPECTED_TEST="${{ needs.build.outputs.expected_test }}"
+
+          TEST_EXEC="/tmp/sdk-test-exec"
+          RESULTS_DIR="/tmp/shard-results"
+          SUMMARY_DIR="/tmp/shard-summary"
+          rm -rf "$TEST_EXEC" "$RESULTS_DIR" "$SUMMARY_DIR"
+          mkdir -p "$TEST_EXEC/.nuget" "$TEST_EXEC/vstest-artifacts" "$TEST_EXEC/.dotnet" "$RESULTS_DIR" "$SUMMARY_DIR"
+          chmod 0700 "$TEST_EXEC/vstest-artifacts"
+
+          ST0=$(date +%s%3N)
+          cp -a /opt/sdk-test-base/TestExecutionDirectoryFiles/. "$TEST_EXEC/"
+          ln -s /opt/test-nuget "$TEST_EXEC/.nuget/packages"
+          if [ "$NUGET_MODE" = "offline" ]; then
+            sed "s|__TEST_EXEC_DIR__|${TEST_EXEC}|g" /opt/sdk-test-base/TestExecutionDirectoryFiles/NuGet.offline.config > "$TEST_EXEC/NuGet.config"
+          else
+            sed "s|__TEST_EXEC_DIR__|${TEST_EXEC}|g" /opt/sdk-test-base/TestExecutionDirectoryFiles/NuGet.hybrid.config > "$TEST_EXEC/NuGet.config"
+          fi
+
+          BUILT_DOTNET_ROOT="/opt/sdk-test-base/artifacts/bin/redist/Debug/dotnet"
+          export DOTNET_ROOT="$BUILT_DOTNET_ROOT"
+          export DOTNET_INSTALL_DIR="$BUILT_DOTNET_ROOT"
+          export DOTNET_CLI_HOME="$TEST_EXEC/.dotnet"
+          export DOTNET_SDK_TEST_EXECUTION_DIRECTORY="$TEST_EXEC"
+          export DOTNET_SDK_TEST_ASSETS_DIRECTORY="$TEST_EXEC/TestAssets"
+          export DOTNET_SDK_TEST_REPO_TEMPLATE_PACKAGES="$TEST_EXEC/template_feed"
+          export DOTNET_SDK_TEST_TEMPLATE_SAMPLES_DIR="$TEST_EXEC/TemplateSamples"
+          export VSTEST_ARTIFACTS_BASE_DIRECTORY="$TEST_EXEC/vstest-artifacts"
+          export NUGET_PACKAGES="/opt/test-nuget"
+          export DOTNET_MULTILEVEL_LOOKUP=0
+          export NUGET_ENABLE_EXPERIMENTAL_HTTP_RETRY=true
+          export NUGET_EXPERIMENTAL_MAX_NETWORK_TRY_COUNT=6
+          export NUGET_EXPERIMENTAL_NETWORK_RETRY_DELAY_MILLISECONDS=1000
+
+          "$BUILT_DOTNET_ROOT/dotnet" new --debug:ephemeral-hive >/dev/null || true
+          ST1=$(date +%s%3N)
+          echo "Test root setup completed in $((ST1 - ST0))ms"
+
+          FILTER=$(jq -r --argjson s "$SHARD" '.shards[$s].filter' /tmp/pr-delta/shards.json)
+          CLS_CNT=$(jq -r --argjson s "$SHARD" '.shards[$s].class_count' /tmp/pr-delta/shards.json)
+          EST_CNT=$(jq -r --argjson s "$SHARD" '.shards[$s].estimated_methods' /tmp/pr-delta/shards.json)
+          echo "=== Shard $SHARD: $CLS_CNT classes, ~$EST_CNT methods, nuget=$NUGET_MODE ==="
+
+          T0=$(date +%s%3N)
+          set +e
+          "$BUILT_DOTNET_ROOT/dotnet" exec "$TEST_DLL" \
+            --filter "$FILTER" \
+            --report-trx \
+            --report-trx-filename "shard-${SHARD}.trx" \
+            --results-directory "$RESULTS_DIR" \
+            --ignore-exit-code 8
+          EXIT_CODE=$?
+          set -e
+          T1=$(date +%s%3N)
+          WALL_MS=$((T1 - T0))
+          echo "Shard $SHARD exit=$EXIT_CODE wall=$((WALL_MS / 1000)).$(printf '%03d' $((WALL_MS % 1000)))s"
+
+          python3 - "$SHARD" "$RESULTS_DIR/shard-${SHARD}.trx" "$WALL_MS" "$EXIT_CODE" "$EXPECTED_TEST" "$SUMMARY_DIR/shard-${SHARD}.json" <<'PY'
+          import json, sys, xml.etree.ElementTree as ET
+          from collections import defaultdict
+
+          shard, trx_path, wall_ms, exit_code, expected, out_json = (
+              int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], sys.argv[6]
+          )
+
+          summary = {
+              "shard": shard,
+              "wall_s": round(wall_ms / 1000.0, 2),
+              "exit_code": exit_code,
+              "total": 0,
+              "passed": 0,
+              "failed": 0,
+              "skipped": 0,
+              "expected_test_passed": False,
+              "failures": [],
+          }
+
+          try:
+              root = ET.parse(trx_path).getroot()
+              ns = {'t': 'http://microsoft.com/schemas/VisualStudio/TeamTest/2010'}
+              c = root.find('.//t:Counters', ns)
+              if c is not None:
+                  summary["total"] = int(c.attrib.get("total", "0"))
+                  summary["passed"] = int(c.attrib.get("passed", "0"))
+                  summary["failed"] = int(c.attrib.get("failed", "0"))
+                  summary["skipped"] = int(c.attrib.get("notExecuted", "0"))
+
+              defs = {}
+              for ut in root.findall('.//t:UnitTest', ns):
+                  tm = ut.find('t:TestMethod', ns)
+                  defs[ut.attrib.get('id')] = tm.attrib.get('className', '').split(',')[0].split('.')[-1] if tm is not None else 'Unknown'
+
+              def parse_dur(s):
+                  if not s: return 0.0
+                  p = s.split(':')
+                  return int(p[0])*3600 + int(p[1])*60 + float(p[2])
+
+              by_cls = defaultdict(float)
+              for r in root.findall('.//t:UnitTestResult', ns):
+                  name = r.attrib.get('testName', '')
+                  outcome = r.attrib.get('outcome', '')
+                  cls = defs.get(r.attrib.get('testId'), 'Unknown')
+                  by_cls[cls] += parse_dur(r.attrib.get('duration', ''))
+                  if expected and expected in name and outcome == 'Passed':
+                      summary["expected_test_passed"] = True
+                  if outcome == 'Failed':
+                      msg_el = r.find('.//t:Message', ns)
+                      msg = (msg_el.text or '').strip().replace('\n', ' ')[:240] if msg_el is not None else ''
+                      summary["failures"].append({"class": cls, "test": name, "message": msg})
+
+              print(f"SHARD {shard} SUMMARY: wall={summary['wall_s']}s total={summary['total']} passed={summary['passed']} failed={summary['failed']} skipped={summary['skipped']} expected_passed={summary['expected_test_passed']}")
+              print("Top 10 slowest classes (sum test duration):")
+              for cls, dur in sorted(by_cls.items(), key=lambda x: -x[1])[:10]:
+                  print(f"  {cls}: {dur:.1f}s")
+              if summary["failures"]:
+                  print(f"FAILURES ({len(summary['failures'])}):")
+                  for fl in summary["failures"][:20]:
+                      print(f"  FAIL {fl['class']}.{fl['test']}: {fl['message']}")
+          except Exception as e:
+              print(f"Failed to parse TRX {trx_path}: {e}")
+
+          with open(out_json, "w", encoding="utf-8") as f:
+              json.dump(summary, f, indent=2)
+          PY
+
+          exit "$EXIT_CODE"
+
+      - name: Upload shard summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-summary-${{ matrix.shard }}
+          path: /tmp/shard-summary/shard-${{ matrix.shard }}.json
+          retention-days: 1
+
+  summarize:
+    needs: [build, test]
+    if: always() && needs.build.outputs.run_fanout == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download shard summaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shard-summary-*
+          path: /tmp/summaries
+          merge-multiple: true
+
+      - name: Aggregate shard totals and verify zero missing tests
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, os
+
+          files = sorted(glob.glob("/tmp/summaries/shard-*.json"))
+          assert files, "No shard summary files found!"
+
+          tot_all = tot_pass = tot_fail = tot_skip = 0
+          max_wall = 0.0
+          sum_wall = 0.0
+          expected_passed = False
+          all_failures = []
+
+          print("=== Per-Shard Results ===")
+          for fp in files:
+              with open(fp, "r", encoding="utf-8") as f:
+                  s = json.load(f)
+              tot_all += s["total"]
+              tot_pass += s["passed"]
+              tot_fail += s["failed"]
+              tot_skip += s["skipped"]
+              max_wall = max(max_wall, s["wall_s"])
+              sum_wall += s["wall_s"]
+              expected_passed = expected_passed or s["expected_test_passed"]
+              all_failures.extend(s.get("failures", []))
+              print(f"  shard {s['shard']:2d}: wall={s['wall_s']:6.2f}s  total={s['total']:4d}  passed={s['passed']:4d}  failed={s['failed']:2d}  skipped={s['skipped']:3d}  exit={s['exit_code']}")
+
+          disc = int(os.environ.get("TOTAL_DISCOVERED", "0") or "0")
+          expected = os.environ.get("EXPECTED_TEST", "").strip()
+          print("\n=== Fan-Out Aggregate Summary ===")
+          print(f"  Shards:          {len(files)}")
+          print(f"  Discovered:      {disc}")
+          print(f"  Executed total:  {tot_all} (passed={tot_pass}, failed={tot_fail}, skipped={tot_skip})")
+          print(f"  Max shard wall:  {max_wall:.2f}s  |  Sum shard compute: {sum_wall:.2f}s  |  Balance ratio: {(sum_wall/len(files))/max_wall if max_wall else 0:.2f}")
+          if expected:
+              print(f"  Expected test '{expected}' passed: {expected_passed}")
+
+          if all_failures:
+              print(f"\n=== ALL FAILURES ({len(all_failures)}) ===")
+              for fl in all_failures[:30]:
+                  print(f"  FAIL {fl['class']}.{fl['test']}: {fl['message']}")
+
+          if expected and not expected_passed:
+              raise SystemExit(f"ERROR: Expected test '{expected}' did not pass!")
+          if tot_fail > 0:
+              raise SystemExit(f"ERROR: {tot_fail} tests failed across shards!")
+          if disc > 0 and tot_all < disc:
+              raise SystemExit(f"ERROR: Missing tests! Executed {tot_all} < discovered {disc}")
+          PY
+        env:
+          TOTAL_DISCOVERED: ${{ needs.build.outputs.total_discovered_tests }}
+          EXPECTED_TEST: ${{ needs.build.outputs.expected_test }}

@@ -1,0 +1,957 @@
+name: "Exp v2: Linux Dual-GHCR Bake (build-base + slim test-base)"
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'exp/gha-v2-linux-fanout'
+
+env:
+  DOTNET_CLI_TELEMETRY_SESSIONID: gha-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+  BUILD_IMAGE: ghcr.io/lbussell/dotnet-sdk-v2-build:linux-x64
+  TEST_IMAGE: ghcr.io/lbussell/dotnet-sdk-v2-test:linux-x64
+  EXP_SOURCE_REVISION_ID: '0000000000000000000000000000000000000000'
+  DOTNET_NOLOGO: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+  DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: '0'
+  DOTNET_SYSTEM_NET_SECURITY_NOREVOCATIONCHECKBYDEFAULT: 'true'
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  bake:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[run-bake]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Prepare canonical container paths and free runner disk
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet || true
+          df -h
+          sudo mkdir -p \
+            /__w/dotnet-sdk/dotnet-sdk \
+            /opt/sdk-cache/dotnet \
+            /opt/sdk-cache/packages \
+            /opt/sdk-cache/artifacts \
+            /opt/sdk-cache/base-meta \
+            /opt/sdk-cache/test-exec-files \
+            /opt/test-nuget
+          sudo chown -R "$(id -u):$(id -g)" /opt/sdk-cache /opt/test-nuget
+          sudo mount --bind "$GITHUB_WORKSPACE" /__w/dotnet-sdk/dotnet-sdk
+          ln -s /opt/sdk-cache/dotnet /__w/dotnet-sdk/dotnet-sdk/.dotnet
+          ln -s /opt/sdk-cache/artifacts /__w/dotnet-sdk/dotnet-sdk/artifacts
+          echo "Bound $GITHUB_WORKSPACE -> /__w/dotnet-sdk/dotnet-sdk"
+
+      - name: Bootstrap .dotnet (with test runtimes) and restore redist + test closure
+        env:
+          DOTNET_INSTALL_TEST_RUNTIMES: 'true'
+          DOTNET_GLOBAL_INSTALL_DIR: /opt/sdk-cache/dotnet
+          DOTNET_INSTALL_DIR: /opt/sdk-cache/dotnet
+          DOTNET_ROOT: /opt/sdk-cache/dotnet
+          NUGET_PACKAGES: /opt/sdk-cache/packages/
+        run: |
+          set -euo pipefail
+          cd /__w/dotnet-sdk/dotnet-sdk
+          T0=$(date +%s)
+          ROOT="/__w/dotnet-sdk/dotnet-sdk"
+
+          COMMON_PROPS=(
+            "/p:Configuration=Debug"
+            "/p:SkipUsingCrossgen=true"
+            "/p:SkipBuildingInstallers=true"
+            "/p:SkipBuildingArchives=true"
+            "/p:_ShouldPublishDotnetAot=false"
+            "/p:EnableSourceControlManagerQueries=false"
+            "/p:EnableSourceLink=false"
+            "/p:SourceRevisionId=${EXP_SOURCE_REVISION_ID}"
+            "/p:ContinuousIntegrationBuild=false"
+            "/p:RepoRoot=${ROOT}/"
+          )
+
+          ./eng/common/build.sh --restore \
+            --projects "${ROOT}/src/Layout/redist/redist.csproj" \
+            /p:SkipUsingCrossgen=true \
+            /p:SkipBuildingInstallers=true \
+            /p:SkipBuildingArchives=true \
+            /p:_ShouldPublishDotnetAot=false \
+            /p:EnableSourceControlManagerQueries=false \
+            /p:EnableSourceLink=false \
+            /p:SourceRevisionId="${EXP_SOURCE_REVISION_ID}"
+
+          echo "=== Installed test runtimes in /opt/sdk-cache/dotnet/shared ==="
+          du -sh /opt/sdk-cache/dotnet/shared/*/* 2>/dev/null || true
+          echo "Total /opt/sdk-cache/dotnet/shared: $(du -sh /opt/sdk-cache/dotnet/shared | cut -f1)"
+
+          EXTRA_AND_TEST_PROJECTS=(
+            "src/Layout/redist/tools/tool_fsc.csproj"
+            "src/BlazorWasmSdk/Tool/Microsoft.NET.Sdk.BlazorWebAssembly.Tool.csproj"
+            "src/StaticWebAssetsSdk/Tool/Microsoft.NET.Sdk.StaticWebAssets.Tool.csproj"
+            "src/RazorSdk/Tool/Microsoft.NET.Sdk.Razor.Tool.csproj"
+            "src/Containers/Microsoft.NET.Build.Containers/Microsoft.NET.Build.Containers.csproj"
+            "src/WebSdk/ProjectSystem/Tasks/Microsoft.NET.Sdk.Web.ProjectSystem.Tasks.csproj"
+            "src/WebSdk/Publish/Tasks/Microsoft.NET.Sdk.Publish.Tasks.csproj"
+            "src/WebSdk/Web/Tasks/Microsoft.NET.Sdk.Web.Tasks.csproj"
+            "src/WebSdk/Worker/Tasks/Microsoft.NET.Sdk.Worker.Tasks.csproj"
+            "test/Microsoft.NET.TestFramework/Microsoft.NET.TestFramework.csproj"
+            "test/dotnet.Tests/dotnet.Tests.csproj"
+            "test/Microsoft.DotNet.Cli.Utils.Tests/Microsoft.DotNet.Cli.Utils.Tests.csproj"
+            "test/Microsoft.NET.Build.Containers.UnitTests/Microsoft.NET.Build.Containers.UnitTests.csproj"
+            "test/Microsoft.NET.Build.Containers.IntegrationTests/Microsoft.NET.Build.Containers.IntegrationTests.csproj"
+            "test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj"
+            "test/Microsoft.NET.Restore.Tests/Microsoft.NET.Restore.Tests.csproj"
+          )
+
+          for proj in "${EXTRA_AND_TEST_PROJECTS[@]}"; do
+            echo "Restoring: $proj"
+            ./.dotnet/dotnet restore "$proj" "${COMMON_PROPS[@]}" --nologo -v:minimal
+          done
+
+          T1=$(date +%s)
+          echo "Bootstrap + restore completed in $((T1 - T0))s"
+
+      - name: Normalize tracked source mtimes to base_epoch
+        run: |
+          set -euo pipefail
+          cd /__w/dotnet-sdk/dotnet-sdk
+          python3 - <<'PY'
+          import json, os, subprocess, time
+
+          t0 = time.perf_counter()
+          head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          commit_epoch = int(subprocess.check_output(["git", "show", "-s", "--format=%ct", "HEAD"], text=True).strip())
+          # Strictly older than any build output produced below, exact integer second for tar fidelity
+          base_epoch = min(commit_epoch, int(time.time()) - 3600)
+
+          raw = subprocess.check_output(["git", "ls-files", "-z"])
+          files = [p.decode("utf-8", errors="surrogateescape") for p in raw.split(b"\0") if p]
+          touched = 0
+          for rel in files:
+              if os.path.exists(rel) and not os.path.islink(rel):
+                  os.utime(rel, (base_epoch, base_epoch))
+                  touched += 1
+
+          state = {
+              "base_sha": head_sha,
+              "base_epoch": base_epoch,
+              "tracked_count": touched,
+              "bake_timestamp": int(time.time()),
+          }
+          with open("/opt/sdk-cache/base-meta/base-state.json", "w", encoding="utf-8") as f:
+              json.dump(state, f, indent=2)
+          with open("/opt/sdk-cache/base-meta/base-sha", "w", encoding="utf-8") as f:
+              f.write(head_sha + "\n")
+          print(f"Normalized {touched} files to base_epoch={base_epoch} (HEAD={head_sha[:10]}) in {(time.perf_counter()-t0)*1000:.1f}ms")
+          PY
+
+      - name: Build redist.csproj and representative test assemblies (analyzers ON)
+        env:
+          DOTNET_GLOBAL_INSTALL_DIR: /opt/sdk-cache/dotnet
+          DOTNET_INSTALL_DIR: /opt/sdk-cache/dotnet
+          DOTNET_ROOT: /opt/sdk-cache/dotnet
+          DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR: /opt/sdk-cache/dotnet
+          NUGET_PACKAGES: /opt/sdk-cache/packages/
+        run: |
+          set -euo pipefail
+          cd /__w/dotnet-sdk/dotnet-sdk
+          export PATH="/opt/sdk-cache/dotnet:${PATH}"
+          ROOT="/__w/dotnet-sdk/dotnet-sdk"
+
+          BUILD_PROPS=(
+            -c Debug
+            /graph
+            /m
+            /nr:false
+            /nologo
+            /tl:off
+            /v:minimal
+            /warnaserror
+            "/warnnotaserror:NU1901;NU1902;NU1903;NU1904"
+            '/p:AdditionalWarningsNotAsErrors=NU1901%3BNU1902%3BNU1903%3BNU1904'
+            /p:SkipUsingCrossgen=true
+            /p:SkipBuildingInstallers=true
+            /p:SkipBuildingArchives=true
+            /p:_ShouldPublishDotnetAot=false
+            /p:EnableSourceControlManagerQueries=false
+            /p:EnableSourceLink=false
+            "/p:SourceRevisionId=${EXP_SOURCE_REVISION_ID}"
+            /p:ContinuousIntegrationBuild=false
+            /p:TreatWarningsAsErrors=true
+            "/p:RepoRoot=${ROOT}/"
+          )
+
+          T0=$(date +%s)
+          echo "=== Building redist.csproj ==="
+          ./.dotnet/dotnet build src/Layout/redist/redist.csproj --no-restore "${BUILD_PROPS[@]}" /clp:Summary\;PerformanceSummary
+          T1=$(date +%s)
+          echo "redist.csproj build completed in $((T1 - T0))s"
+
+          SDK_VER=$(ls -1 /opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/sdk | head -n 1)
+          echo "$SDK_VER" > /opt/sdk-cache/base-meta/sdk-version
+          echo "Built SDK version: $SDK_VER"
+          (cd /tmp && /opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/dotnet --info | head -n 30)
+
+          echo "=== Building test/Microsoft.NET.TestFramework/Microsoft.NET.TestFramework.csproj (packs Testpackages) ==="
+          ./.dotnet/dotnet build test/Microsoft.NET.TestFramework/Microsoft.NET.TestFramework.csproj --no-restore "${BUILD_PROPS[@]}"
+          echo "Packed Testpackages count: $(find artifacts/tmp/Debug/testing/testpackages -name '*.nupkg' 2>/dev/null | wc -l)"
+          ls -la artifacts/tmp/Debug/testing/testpackages || true
+
+          TEST_PROJECTS=(
+            "test/dotnet.Tests/dotnet.Tests.csproj"
+            "test/Microsoft.DotNet.Cli.Utils.Tests/Microsoft.DotNet.Cli.Utils.Tests.csproj"
+            "test/Microsoft.NET.Build.Containers.UnitTests/Microsoft.NET.Build.Containers.UnitTests.csproj"
+            "test/Microsoft.NET.Build.Containers.IntegrationTests/Microsoft.NET.Build.Containers.IntegrationTests.csproj"
+            "test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj"
+            "test/Microsoft.NET.Restore.Tests/Microsoft.NET.Restore.Tests.csproj"
+          )
+
+          for proj in "${TEST_PROJECTS[@]}"; do
+            PT0=$(date +%s)
+            echo "=== Building $proj ==="
+            ./.dotnet/dotnet build "$proj" --no-restore "${BUILD_PROPS[@]}"
+            PT1=$(date +%s)
+            echo "Built $proj in $((PT1 - PT0))s"
+          done
+
+          # Build standalone 30ms System.Reflection.Metadata test-class discoverer (exact AssemblyScheduler logic)
+          mkdir -p /tmp/shard-discover-src /opt/sdk-cache/base-meta/shard-discover
+          cat > /tmp/shard-discover-src/shard-discover.csproj <<'CSPROJ'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net12.0</TargetFramework>
+              <Nullable>enable</Nullable>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <UseAppHost>false</UseAppHost>
+              <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+            </PropertyGroup>
+          </Project>
+          CSPROJ
+          cat > /tmp/shard-discover-src/Program.cs <<'CS'
+          using System.Reflection;
+          using System.Reflection.Metadata;
+          using System.Reflection.PortableExecutable;
+          using System.Text.Json;
+
+          if (args.Length != 1) { Console.Error.WriteLine("Usage: shard-discover <assembly.dll>"); return 1; }
+
+          using var stream = File.OpenRead(args[0]);
+          using var peReader = new PEReader(stream);
+          var reader = peReader.GetMetadataReader();
+
+          static bool IsValidIdentifier(MetadataReader r, StringHandle h)
+          {
+              var name = r.GetString(h);
+              foreach (char c in name)
+                  if (c is '<' or '>' or '$') return false;
+              return true;
+          }
+
+          static bool? InheritsFromObject(MetadataReader r, TypeDefinition t)
+          {
+              if (t.BaseType.Kind != HandleKind.TypeReference) return null;
+              var tr = r.GetTypeReference((TypeReferenceHandle)t.BaseType);
+              return r.GetString(tr.Namespace) == "System" && r.GetString(tr.Name) == "Object";
+          }
+
+          static string GetFullName(MetadataReader r, TypeDefinition t)
+          {
+              var typeName = r.GetString(t.Name);
+              if ((t.Attributes & TypeAttributes.VisibilityMask) == TypeAttributes.NestedPublic)
+              {
+                  var declaring = r.GetTypeDefinition(t.GetDeclaringType());
+                  return $"{GetFullName(r, declaring)}+{typeName}";
+              }
+              var ns = r.GetString(t.Namespace);
+              return string.IsNullOrEmpty(ns) ? typeName : $"{ns}.{typeName}";
+          }
+
+          static int GetMethodCount(MetadataReader r, TypeDefinition t)
+          {
+              int count = 0;
+              foreach (var mh in t.GetMethods())
+              {
+                  var md = r.GetMethodDefinition(mh);
+                  if (md.GetCustomAttributes().Count == 0 || !IsValidIdentifier(r, md.Name)) continue;
+                  if ((md.Attributes & MethodAttributes.Public) != MethodAttributes.Public) continue;
+                  count++;
+              }
+              return count;
+          }
+
+          static bool HasTestClassAttribute(MetadataReader r, TypeDefinition t)
+          {
+              foreach (var ah in t.GetCustomAttributes())
+              {
+                  var attr = r.GetCustomAttribute(ah);
+                  if (attr.Constructor.Kind == HandleKind.MemberReference)
+                  {
+                      var mr = r.GetMemberReference((MemberReferenceHandle)attr.Constructor);
+                      if (mr.Parent.Kind == HandleKind.TypeReference)
+                      {
+                          var tr = r.GetTypeReference((TypeReferenceHandle)mr.Parent);
+                          if (r.GetString(tr.Name) is "TestClassAttribute") return true;
+                      }
+                  }
+              }
+              return false;
+          }
+
+          var list = new List<object>();
+          foreach (var handle in reader.TypeDefinitions)
+          {
+              var type = reader.GetTypeDefinition(handle);
+              var vis = type.Attributes & TypeAttributes.VisibilityMask;
+              if (vis != TypeAttributes.Public && vis != TypeAttributes.NestedPublic) continue;
+              if ((type.Attributes & TypeAttributes.Abstract) == TypeAttributes.Abstract) continue;
+              if (type.GetGenericParameters().Count != 0) continue;
+              if ((type.Attributes & TypeAttributes.ClassSemanticsMask) != TypeAttributes.Class) continue;
+              if (!IsValidIdentifier(reader, type.Name)) continue;
+
+              int methodCount = GetMethodCount(reader, type);
+              bool include = methodCount > 0 || HasTestClassAttribute(reader, type) || !(InheritsFromObject(reader, type) ?? false);
+              if (!include) continue;
+
+              list.Add(new { fullName = GetFullName(reader, type), methodCount = Math.Max(methodCount, 1), isTestClass = HasTestClassAttribute(reader, type) });
+          }
+
+          Console.WriteLine(JsonSerializer.Serialize(list));
+          return 0;
+          CS
+          (cd /tmp/shard-discover-src && /opt/sdk-cache/dotnet/dotnet build -c Release -o /opt/sdk-cache/base-meta/shard-discover --nologo -v:minimal)
+          rm -rf /tmp/shard-discover-src
+
+          # Record resolved TargetPath for each pre-built test project
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          projects = [
+              "test/dotnet.Tests/dotnet.Tests.csproj",
+              "test/Microsoft.DotNet.Cli.Utils.Tests/Microsoft.DotNet.Cli.Utils.Tests.csproj",
+              "test/Microsoft.NET.Build.Containers.UnitTests/Microsoft.NET.Build.Containers.UnitTests.csproj",
+              "test/Microsoft.NET.Build.Containers.IntegrationTests/Microsoft.NET.Build.Containers.IntegrationTests.csproj",
+              "test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj",
+              "test/Microsoft.NET.Restore.Tests/Microsoft.NET.Restore.Tests.csproj",
+          ]
+          mapping = {}
+          for p in projects:
+              tp = subprocess.check_output(
+                  ["/opt/sdk-cache/dotnet/dotnet", "msbuild", p, "-nologo", "-getProperty:TargetPath", "-p:Configuration=Debug"],
+                  text=True
+              ).strip()
+              if not tp:
+                  tfms = subprocess.check_output(
+                      ["/opt/sdk-cache/dotnet/dotnet", "msbuild", p, "-nologo", "-getProperty:TargetFrameworks", "-p:Configuration=Debug"],
+                      text=True
+                  ).strip()
+                  first_tfm = [t.strip() for t in tfms.split(";") if t.strip()][0]
+                  tp = subprocess.check_output(
+                      ["/opt/sdk-cache/dotnet/dotnet", "msbuild", p, "-nologo", "-getProperty:TargetPath", "-p:Configuration=Debug", f"-p:TargetFramework={first_tfm}"],
+                      text=True
+                  ).strip()
+              # Store relative to /opt/sdk-cache/ (starts with artifacts/bin/...)
+              rel = os.path.relpath(os.path.realpath(tp), "/opt/sdk-cache")
+              assert os.path.isfile(os.path.join("/opt/sdk-cache", rel)), f"Missing {rel}"
+              mapping[p] = rel
+              print(f"  {p} -> {rel}")
+          with open("/opt/sdk-cache/base-meta/test-dlls.json", "w", encoding="utf-8") as f:
+              json.dump(mapping, f, indent=2)
+          PY
+
+      - name: Stage TestExecutionDirectoryFiles and seed frozen /opt/test-nuget cache
+        run: |
+          set -euo pipefail
+          cd /__w/dotnet-sdk/dotnet-sdk
+          T0=$(date +%s)
+
+          DEST="/opt/sdk-cache/test-exec-files"
+          rm -rf "$DEST"
+          mkdir -p "$DEST/eng" "$DEST/scripts" "$DEST/test" "$DEST/Layout/Workloads/Manifests" "$DEST/Testpackages"
+
+          cp -a test/TestAssets "$DEST/TestAssets"
+          cp -a template_feed "$DEST/template_feed"
+          cp -a documentation/TemplateEngine/Samples "$DEST/TemplateSamples"
+          if [ -d "artifacts/tmp/Debug/testing/testpackages" ]; then
+            cp -a artifacts/tmp/Debug/testing/testpackages/. "$DEST/Testpackages/"
+          fi
+
+          cp artifacts/tmp/Debug/testing/global.json "$DEST/global.json"
+          cp test/Common/Empty.props "$DEST/Directory.Build.props"
+          cp test/Common/Empty.targets "$DEST/Directory.Build.targets"
+          cp test/Common/.editorconfig "$DEST/.editorconfig"
+          cp testAsset.props "$DEST/testAsset.props"
+          cp eng/Versions.props eng/Version.Details.props eng/ManualVersions.props "$DEST/eng/"
+          cp scripts/EvaluateConditionalTestScopes.cs "$DEST/scripts/"
+          cp test/ConditionalTests.targets "$DEST/test/"
+          cp src/Layout/redist/targets/BundledTemplates.targets \
+             src/Layout/redist/targets/BundledManifests.targets \
+             src/Layout/redist/targets/GenerateLayout.targets \
+             src/Layout/redist/targets/GenerateBundledVersions.targets \
+             src/Layout/redist/targets/GenerateInstallerLayout.targets \
+             src/Layout/redist/targets/GenerateMSIs.targets \
+             src/Layout/redist/msbuild-entitlements.plist \
+             src/Layout/redist/roslyn-entitlements.plist \
+             src/Layout/redist/dnx \
+             src/Layout/redist/dnx.cmd \
+             "$DEST/Layout/"
+          cp src/Workloads/Manifests/Directory.Build.targets \
+             src/Workloads/Manifests/manifest-packages.csproj \
+             "$DEST/Layout/Workloads/Manifests/"
+
+          # Pure offline NuGet config (ZERO network feeds)
+          cat > "$DEST/NuGet.offline.config" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="frozen-test-cache" value="/opt/test-nuget" />
+              <add key="testpackages" value="__TEST_EXEC_DIR__/Testpackages" />
+            </packageSources>
+          </configuration>
+          EOF
+
+          # Hybrid fast NuGet config: local frozen cache + Testpackages + trimmed Helix public feeds
+          cat > "$DEST/NuGet.hybrid.config" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="frozen-test-cache" value="/opt/test-nuget" />
+              <add key="testpackages" value="__TEST_EXEC_DIR__/Testpackages" />
+              <add key="dotnet-public" value="https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet-public/nuget/v3/index.json" />
+              <add key="dotnet12" value="https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet12/nuget/v3/index.json" />
+              <add key="dotnet12-transport" value="https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet12-transport/nuget/v3/index.json" />
+              <add key="dotnet11" value="https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet11/nuget/v3/index.json" />
+              <add key="dotnet11-transport" value="https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet11-transport/nuget/v3/index.json" />
+              <add key="dotnet10" value="https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet10/nuget/v3/index.json" />
+              <add key="dotnet9" value="https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet9/nuget/v3/index.json" />
+              <add key="dotnet8" value="https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet8/nuget/v3/index.json" />
+              <add key="dotnet8-workloads" value="https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet8-workloads/nuget/v3/index.json" />
+              <add key="dotnet7" value="https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet7/nuget/v3/index.json" />
+              <add key="dotnet6" value="https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet6/nuget/v3/index.json" />
+              <add key="dotnet-tools" value="https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet-tools/nuget/v3/index.json" />
+              <add key="test-tools" value="https://pkgs.dev.azure.com/dnceng/public/_packaging/test-tools/nuget/v3/index.json" />
+            </packageSources>
+          </configuration>
+          EOF
+
+          # Seed /opt/test-nuget using freshly built SDK outside .git
+          SEED_EXEC="/tmp/bake-seed-exec"
+          rm -rf "$SEED_EXEC" /tmp/bake-seed-results
+          mkdir -p "$SEED_EXEC/.nuget" "$SEED_EXEC/vstest-artifacts" "$SEED_EXEC/.dotnet" /tmp/bake-seed-results
+          chmod 0700 "$SEED_EXEC/vstest-artifacts"
+          cp -a "$DEST/." "$SEED_EXEC/"
+          sed "s|__TEST_EXEC_DIR__|${SEED_EXEC}|g" "$DEST/NuGet.hybrid.config" > "$SEED_EXEC/NuGet.config"
+          ln -s /opt/test-nuget "$SEED_EXEC/.nuget/packages"
+
+          BUILT_DOTNET_ROOT="/opt/sdk-cache/artifacts/bin/redist/Debug/dotnet"
+          export DOTNET_ROOT="$BUILT_DOTNET_ROOT"
+          export DOTNET_INSTALL_DIR="$BUILT_DOTNET_ROOT"
+          export DOTNET_CLI_HOME="$SEED_EXEC/.dotnet"
+          export DOTNET_SDK_TEST_EXECUTION_DIRECTORY="$SEED_EXEC"
+          export DOTNET_SDK_TEST_ASSETS_DIRECTORY="$SEED_EXEC/TestAssets"
+          export DOTNET_SDK_TEST_REPO_TEMPLATE_PACKAGES="$SEED_EXEC/template_feed"
+          export DOTNET_SDK_TEST_TEMPLATE_SAMPLES_DIR="$SEED_EXEC/TemplateSamples"
+          export VSTEST_ARTIFACTS_BASE_DIRECTORY="$SEED_EXEC/vstest-artifacts"
+          export NUGET_PACKAGES="/opt/test-nuget"
+          export DOTNET_MULTILEVEL_LOOKUP=0
+
+          "$BUILT_DOTNET_ROOT/dotnet" new --debug:ephemeral-hive >/dev/null || true
+
+          RESTORE_DLL="/opt/sdk-cache/$(jq -r '.["test/Microsoft.NET.Restore.Tests/Microsoft.NET.Restore.Tests.csproj"]' /opt/sdk-cache/base-meta/test-dlls.json)"
+          BUILD_DLL="/opt/sdk-cache/$(jq -r '.["test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj"]' /opt/sdk-cache/base-meta/test-dlls.json)"
+          DOTNET_TESTS_DLL="/opt/sdk-cache/$(jq -r '.["test/dotnet.Tests/dotnet.Tests.csproj"]' /opt/sdk-cache/base-meta/test-dlls.json)"
+
+          echo "=== Verifying shard-discover.dll on dotnet.Tests.dll ==="
+          /opt/sdk-cache/dotnet/dotnet /opt/sdk-cache/base-meta/shard-discover/shard-discover.dll "$DOTNET_TESTS_DLL" > /tmp/shard-discover.json
+          python3 - <<'PY'
+          import json
+          with open("/tmp/shard-discover.json", encoding="utf-8") as f:
+              items = json.load(f)
+          tcs = [x for x in items if x["isTestClass"]]
+          print(f"shard-discover: total candidate classes={len(items)}, [TestClass]={len(tcs)}, sum methods={sum(x['methodCount'] for x in tcs)}")
+          for x in tcs[:5]:
+              print(" ", x)
+          PY
+
+          echo "=== Pre-seeding /opt/test-nuget with core test packages from repo .packages ==="
+          for pkg in newtonsoft.json mstest mstest.sdk mstest.testframework mstest.testadapter mstest.analyzers \
+                     microsoft.net.test.sdk microsoft.testplatform.testhost microsoft.testplatform.objectmodel \
+                     microsoft.testing.platform microsoft.testing.platform.msbuild microsoft.testing.extensions.trxreport \
+                     microsoft.testing.extensions.trxreport.abstractions microsoft.testing.extensions.codecoverage \
+                     microsoft.codecoverage xunit xunit.core xunit.assert xunit.extensibility.core \
+                     xunit.extensibility.execution xunit.abstractions xunit.runner.visualstudio netstandard.library; do
+            if [ -d "/opt/sdk-cache/packages/$pkg" ]; then
+              cp -a "/opt/sdk-cache/packages/$pkg" "/opt/test-nuget/"
+            fi
+          done
+
+          echo "=== Seeding /opt/test-nuget via Microsoft.NET.Build.Tests fast slice ==="
+          "$BUILT_DOTNET_ROOT/dotnet" exec "$BUILD_DLL" \
+            --filter "FullyQualifiedName~GivenThatWeWantToFloatWarningLevels." \
+            --results-directory /tmp/bake-seed-results --report-trx --report-trx-filename seed-build.trx
+
+          echo "=== Seeding /opt/test-nuget via dotnet.Tests fast verification slice (including Library.ContainsAnalyzer) ==="
+          "$BUILT_DOTNET_ROOT/dotnet" exec "$DOTNET_TESTS_DLL" \
+            --filter "FullyQualifiedName~GivenDotnetBuildBuildsCsproj.It_resolves_analyzers_targeting_multiple_roslyn_versions|FullyQualifiedName~GivenWorkloadManifestUpdater." \
+            --results-directory /tmp/bake-seed-results --report-trx --report-trx-filename seed-dotnet.trx
+
+          echo "=== Verifying 100% OFFLINE NuGet.offline.config on Microsoft.NET.Build.Tests slice ==="
+          sed "s|__TEST_EXEC_DIR__|${SEED_EXEC}|g" "$DEST/NuGet.offline.config" > "$SEED_EXEC/NuGet.config"
+          "$BUILT_DOTNET_ROOT/dotnet" exec "$BUILD_DLL" \
+            --filter "FullyQualifiedName~GivenThatWeWantToFloatWarningLevels." \
+            --results-directory /tmp/bake-seed-results --report-trx --report-trx-filename verify-offline-build.trx
+
+          "$BUILT_DOTNET_ROOT/dotnet" build-server shutdown || true
+          rm -rf "$SEED_EXEC" /tmp/bake-seed-results
+
+          T1=$(date +%s)
+          echo "Seeded /opt/test-nuget in $((T1 - T0))s: size=$(du -sh /opt/test-nuget | cut -f1), packages=$(find /opt/test-nuget -mindepth 1 -maxdepth 1 -type d | wc -l)"
+          echo "TestExecutionDirectoryFiles size: $(du -sh "$DEST" | cut -f1)"
+
+      - name: Trim build-base layers and verify --no-restore incremental MSBuild passes
+        run: |
+          set -euo pipefail
+          cd /__w/dotnet-sdk/dotnet-sdk
+
+          echo "=== Sizes BEFORE trim ==="
+          du -sh /opt/sdk-cache/dotnet /opt/sdk-cache/packages /opt/sdk-cache/artifacts /opt/test-nuget /opt/sdk-cache/test-exec-files
+          echo "--- Top 20 package dirs BEFORE trim ---"
+          du -sm /opt/sdk-cache/packages/* 2>/dev/null | sort -rn | head -n 20
+          echo "--- Top 15 artifacts/bin dirs ---"
+          du -sm /opt/sdk-cache/artifacts/bin/* 2>/dev/null | sort -rn | head -n 15
+          echo "--- artifacts/bin/redist/Debug subdirs ---"
+          du -sm /opt/sdk-cache/artifacts/bin/redist/Debug/* 2>/dev/null | sort -rn | head -n 15
+          echo "--- Top 15 artifacts/obj dirs ---"
+          du -sm /opt/sdk-cache/artifacts/obj/* 2>/dev/null | sort -rn | head -n 15
+
+          python3 - <<'PY'
+          import glob, os, re, shutil
+
+          pkg_root = "/opt/sdk-cache/packages"
+
+          # 1. Collect any .nupkg explicitly referenced by redist incremental-layout manifests
+          keep_nupkgs = set()
+          referenced_pkgs = set()
+          for inp in glob.glob("/opt/sdk-cache/artifacts/obj/redist/Debug/*/incremental-layout/*.inputs"):
+              with open(inp, "r", encoding="utf-8", errors="ignore") as f:
+                  for line in f:
+                      for m in re.finditer(r"/opt/sdk-cache/packages/([^/|\\\s]+)", line):
+                          referenced_pkgs.add(m.group(1).lower())
+                      for m in re.finditer(r"(/opt/sdk-cache/packages/[^|\s]+\.nupkg)", line):
+                          keep_nupkgs.add(os.path.normpath(m.group(1)))
+
+          print(f"Found {len(keep_nupkgs)} .nupkg files referenced in redist incremental-layout manifests")
+          for k in sorted(keep_nupkgs):
+              print(f"  keep nupkg: {k}")
+
+          # 2. Delete raw *.nupkg / *.snupkg except kept ones and those inside contentFiles/
+          del_nupkg_bytes = 0
+          del_nupkg_count = 0
+          for dirpath, _, filenames in os.walk(pkg_root):
+              if "/contentFiles/" in dirpath.replace("\\", "/") or "/contentfiles/" in dirpath.replace("\\", "/"):
+                  continue
+              for fn in filenames:
+                  if fn.endswith(".nupkg") or fn.endswith(".snupkg"):
+                      full = os.path.normpath(os.path.join(dirpath, fn))
+                      if full in keep_nupkgs:
+                          continue
+                      try:
+                          del_nupkg_bytes += os.path.getsize(full)
+                          os.remove(full)
+                          del_nupkg_count += 1
+                      except OSError:
+                          pass
+          print(f"Deleted {del_nupkg_count} raw .nupkg/.snupkg files saving {del_nupkg_bytes/1024/1024:.1f} MB")
+
+          # 3. Strip unused cross-OS win-*/osx-*/windowsdesktop/wix packages, preserving ONLY hostfxr.dll
+          #    (~350 KB per win-* arch, which Microsoft.DotNet.SdkResolver copies during build)
+          cross_os_patterns = (
+              ".win-x64", ".win-x86", ".win-arm64",
+              ".osx-x64", ".osx-arm64",
+              "runtime.win-", "runtime.osx-",
+              "microsoft.windowsdesktop.app.runtime.",
+              "microsoft.wixtoolset.",
+          )
+          del_cross_bytes = 0
+          del_cross_dirs = []
+          for entry in sorted(os.listdir(pkg_root)):
+              low = entry.lower()
+              if low in referenced_pkgs:
+                  continue
+              if any(pat in low for pat in cross_os_patterns):
+                  src = os.path.join(pkg_root, entry)
+                  if os.path.isdir(src):
+                      saved = 0
+                      for dp, _, fs in os.walk(src):
+                          for fn in fs:
+                              if fn.lower() == "hostfxr.dll":
+                                  continue
+                              full = os.path.join(dp, fn)
+                              try:
+                                  if not os.path.islink(full):
+                                      saved += os.path.getsize(full)
+                                  os.remove(full)
+                              except OSError:
+                                  pass
+                      # Prune empty subdirs
+                      for dp, dirs, files in os.walk(src, topdown=False):
+                          if not os.listdir(dp):
+                              os.rmdir(dp)
+                      del_cross_bytes += saved
+                      del_cross_dirs.append((entry, saved / 1024 / 1024))
+          print(f"Stripped {len(del_cross_dirs)} cross-OS package dirs (keeping only hostfxr.dll) saving {del_cross_bytes/1024/1024:.1f} MB:")
+          for name, mb in sorted(del_cross_dirs, key=lambda x: -x[1])[:20]:
+              print(f"  trimmed: {name} ({mb:.1f} MB)")
+          PY
+
+          # 4. Deduplicate downlevel test runtimes (6.0..11.0) from stage-0 .dotnet/shared ONLY.
+          #    Keep 12.0.* in .dotnet/shared; ALL 6.0..12.0 remain in artifacts/bin/redist/Debug/dotnet/shared!
+          echo "=== Deduplicating downlevel runtimes from /opt/sdk-cache/dotnet/shared ==="
+          for fx_dir in /opt/sdk-cache/dotnet/shared/Microsoft.NETCore.App /opt/sdk-cache/dotnet/shared/Microsoft.AspNetCore.App; do
+            [ -d "$fx_dir" ] || continue
+            for ver_dir in "$fx_dir"/*; do
+              ver=$(basename "$ver_dir")
+              case "$ver" in
+                12.*) echo "  keeping stage-0 runtime: $fx_dir/$ver" ;;
+                *)
+                  echo "  removing duplicate downlevel runtime from stage-0: $fx_dir/$ver ($(du -sh "$ver_dir" | cut -f1))"
+                  rm -rf "$ver_dir"
+                  ;;
+              esac
+            done
+          done
+
+          # Clean transient logs/temp dirs (keep artifacts/tmp/Debug/testing so BuildTestPackages stays up-to-date)
+          rm -rf \
+            /opt/sdk-cache/artifacts/log \
+            /opt/sdk-cache/artifacts/.dotnetup \
+            /opt/sdk-cache/artifacts/.home \
+            /opt/sdk-cache/artifacts/.nuget
+
+          echo "=== LIVE DRY-RUN: Verify --no-restore /graph incremental MSBuild after trim ==="
+          export DOTNET_ROOT=/opt/sdk-cache/dotnet
+          export DOTNET_INSTALL_DIR=/opt/sdk-cache/dotnet
+          export DOTNET_GLOBAL_INSTALL_DIR=/opt/sdk-cache/dotnet
+          export DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR=/opt/sdk-cache/dotnet
+          export NUGET_PACKAGES=/opt/sdk-cache/packages/
+          export PATH="/opt/sdk-cache/dotnet:${PATH}"
+          ROOT="/__w/dotnet-sdk/dotnet-sdk"
+
+          DRY_PROPS=(
+            --no-restore
+            -c Debug
+            /graph
+            /m
+            /nr:false
+            /nologo
+            /tl:off
+            /v:minimal
+            /warnaserror
+            "/warnnotaserror:NU1901;NU1902;NU1903;NU1904"
+            '/p:AdditionalWarningsNotAsErrors=NU1901%3BNU1902%3BNU1903%3BNU1904'
+            /p:SkipUsingCrossgen=true
+            /p:SkipBuildingInstallers=true
+            /p:SkipBuildingArchives=true
+            /p:_ShouldPublishDotnetAot=false
+            /p:EnableSourceControlManagerQueries=false
+            /p:EnableSourceLink=false
+            "/p:SourceRevisionId=${EXP_SOURCE_REVISION_ID}"
+            /p:ContinuousIntegrationBuild=false
+            /p:TreatWarningsAsErrors=true
+            "/p:RepoRoot=${ROOT}/"
+          )
+
+          DT0=$(date +%s)
+          ./.dotnet/dotnet build src/Layout/redist/redist.csproj "${DRY_PROPS[@]}" "/flp1:logfile=/tmp/dryrun-redist.log;verbosity=minimal;PerformanceSummary"
+          ./.dotnet/dotnet build test/dotnet.Tests/dotnet.Tests.csproj "${DRY_PROPS[@]}"
+          ./.dotnet/dotnet build test/Microsoft.DotNet.Cli.Utils.Tests/Microsoft.DotNet.Cli.Utils.Tests.csproj "${DRY_PROPS[@]}"
+          DT1=$(date +%s)
+          echo "Dry-run incremental build (redist + dotnet.Tests + Cli.Utils.Tests) PASSED in $((DT1 - DT0))s!"
+          grep -E 'ms\s+Csc\s|ms\s+Vbc\s' /tmp/dryrun-redist.log || echo "0 Csc/Vbc invocations on dry-run!"
+
+          # Dry-run passed -> permanently delete trimmed cross-OS staging dir & clean logs
+          rm -rf /tmp/trimmed-cross-os-pkgs /opt/sdk-cache/artifacts/log
+
+          echo "=== Verify downlevel test runtimes still present in TestHostDotNetRoot ==="
+          ls -la /opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/shared/Microsoft.NETCore.App
+
+          echo "=== Sizes AFTER trim ==="
+          du -sh /opt/sdk-cache/dotnet /opt/sdk-cache/packages /opt/sdk-cache/artifacts /opt/test-nuget /opt/sdk-cache/test-exec-files
+          echo "--- /opt/sdk-cache/artifacts breakdown ---"
+          du -sh /opt/sdk-cache/artifacts/* 2>/dev/null || true
+
+      - name: Generate SHA256 manifest of test-base binary outputs and stage slim test-base context
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, shutil, time
+
+          t0 = time.perf_counter()
+          cache_root = "/opt/sdk-cache"
+          test_ctx = "/opt/sdk-test-ctx"
+          test_bin_dst = os.path.join(test_ctx, "test-bin")
+          if os.path.exists(test_ctx):
+              shutil.rmtree(test_ctx)
+          os.makedirs(test_bin_dst, exist_ok=True)
+
+          # Exact list of artifacts/bin subtrees included in slim test-base AND delta tracking
+          # Note: dotnet.Tests outputs directly into artifacts/bin/redist/Debug/ (alongside dotnet/),
+          # so we include redist/Debug/dotnet/** plus redist/Debug/* EXCLUDING dotnet-installer and net*
+          bin_root = os.path.join(cache_root, "artifacts", "bin")
+          tracked_files = []
+
+          def add_tree(rel_subpath):
+              src_dir = os.path.join(bin_root, rel_subpath)
+              if not os.path.isdir(src_dir):
+                  return
+              for dp, dirs, files in os.walk(src_dir):
+                  dirs.sort()
+                  files.sort()
+                  for fn in files:
+                      full = os.path.join(dp, fn)
+                      rel_from_cache = os.path.relpath(full, cache_root)
+                      tracked_files.append((full, rel_from_cache))
+
+          # 1. redist/Debug (excluding dotnet-installer and net12.0 intermediate layout)
+          redist_debug = os.path.join(bin_root, "redist", "Debug")
+          for entry in sorted(os.listdir(redist_debug)):
+              if entry == "dotnet-installer" or entry.startswith("net"):
+                  continue
+              p = os.path.join(redist_debug, entry)
+              if os.path.isdir(p):
+                  add_tree(os.path.join("redist", "Debug", entry))
+              elif os.path.isfile(p) or os.path.islink(p):
+                  tracked_files.append((p, os.path.relpath(p, cache_root)))
+
+          # 2. Other pre-built test project output trees (derived dynamically from test-dlls.json!)
+          with open(os.path.join(cache_root, "base-meta", "test-dlls.json"), "r", encoding="utf-8") as f:
+              test_dlls = json.load(f)
+          extra_roots = set()
+          for rel_dll in test_dlls.values():
+              # rel_dll looks like artifacts/bin/<TopDir>/...
+              parts = rel_dll.split("/")
+              if len(parts) >= 3 and parts[0] == "artifacts" and parts[1] == "bin" and parts[2] != "redist":
+                  extra_roots.add(parts[2])
+          print("Dynamic test-base extra bin roots:", sorted(extra_roots))
+          for sub in sorted(extra_roots):
+              add_tree(sub)
+
+          manifest_path = os.path.join(cache_root, "base-meta", "bin-manifest.tsv")
+          total_bytes = 0
+          with open(manifest_path, "w", encoding="utf-8") as mf:
+              for full, rel in tracked_files:
+                  st = os.lstat(full)
+                  if os.path.islink(full):
+                      link_target = os.readlink(full)
+                      h = "SYMLINK:" + link_target
+                      sz = 0
+                  else:
+                      hasher = hashlib.sha256()
+                      with open(full, "rb") as f:
+                          for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                              hasher.update(chunk)
+                      h = hasher.hexdigest()
+                      sz = st.st_size
+                      total_bytes += sz
+                  mf.write(f"{rel}\t{sz}\t{st.st_mtime_ns}\t{h}\n")
+
+                  # Stage into /opt/sdk-test-ctx/test-bin/ (relative to artifacts/bin/) via hardlink
+                  rel_from_bin = os.path.relpath(full, bin_root)
+                  dst = os.path.join(test_bin_dst, rel_from_bin)
+                  os.makedirs(os.path.dirname(dst), exist_ok=True)
+                  if os.path.islink(full):
+                      os.symlink(os.readlink(full), dst)
+                  else:
+                      os.link(full, dst)
+
+          # Record sample mtime in base-state.json for verification
+          state_path = os.path.join(cache_root, "base-meta", "base-state.json")
+          with open(state_path, "r", encoding="utf-8") as f:
+              state = json.load(f)
+          sample = os.path.join(bin_root, "redist", "Debug", "dotnet", "dotnet")
+          if os.path.exists(sample):
+              state["sample_output_file"] = {"path": "artifacts/bin/redist/Debug/dotnet/dotnet", "mtime_ns": os.stat(sample).st_mtime_ns}
+          with open(state_path, "w", encoding="utf-8") as f:
+              json.dump(state, f, indent=2)
+
+          print(f"Manifest hashed & hardlinked {len(tracked_files)} files ({total_bytes/1024/1024:.1f} MB) in {time.perf_counter()-t0:.2f}s")
+          PY
+
+          # Hardlink test-nuget, test-exec-files, and base-meta into /opt/sdk-test-ctx (0 extra disk!)
+          cp -al /opt/test-nuget /opt/sdk-test-ctx/test-nuget
+          cp -al /opt/sdk-cache/test-exec-files /opt/sdk-test-ctx/test-exec-files
+          cp -al /opt/sdk-cache/base-meta /opt/sdk-test-ctx/base-meta
+          cp -al /opt/test-nuget /opt/sdk-cache/test-nuget
+
+          echo "=== Slim test-base context breakdown ==="
+          du -sh /opt/sdk-test-ctx/*
+
+      - name: Generate Dockerfiles for build-base and slim test-base
+        run: |
+          set -euo pipefail
+
+          cat <<'EOF' > /opt/sdk-cache/Dockerfile
+          FROM ubuntu:24.04
+
+          LABEL org.opencontainers.image.source="https://github.com/lbussell/dotnet-sdk"
+          LABEL org.opencontainers.image.description="Trimmed layered build-base image for dotnet/sdk incremental PR builds (v2)"
+
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+                ca-certificates \
+                curl \
+                git \
+                jq \
+                libgcc-s1 \
+                libicu74 \
+                libkrb5-3 \
+                libssl3t64 \
+                libstdc++6 \
+                python3 \
+                unzip \
+                zlib1g \
+                zstd \
+              && rm -rf /var/lib/apt/lists/* \
+              && git config --system --add safe.directory '*'
+
+          # Layer 1: Bootstrap stage-0 .NET SDK (changes rarely)
+          COPY dotnet /opt/sdk-cache/dotnet
+
+          # Layer 2: Stripped warm NuGet package cache (no raw nupkgs, no unused cross-OS packs)
+          COPY packages /opt/sdk-cache/packages
+
+          # Layer 3: Pre-baked frozen offline test NuGet cache (enables fast in-place PR tests)
+          COPY test-nuget /opt/test-nuget
+
+          # Layer 4: Pre-built main SDK layout + bin + obj + test-exec-files + base-meta
+          COPY artifacts /opt/sdk-cache/artifacts
+          COPY test-exec-files /opt/sdk-cache/test-exec-files
+          COPY base-meta /opt/sdk-cache/base-meta
+
+          ENV DOTNET_ROOT=/opt/sdk-cache/dotnet \
+              DOTNET_INSTALL_DIR=/opt/sdk-cache/dotnet \
+              DOTNET_GLOBAL_INSTALL_DIR=/opt/sdk-cache/dotnet \
+              NUGET_PACKAGES=/opt/sdk-cache/packages/ \
+              DOTNET_NOLOGO=1 \
+              DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+              DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 \
+              DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0 \
+              PATH="/opt/sdk-cache/dotnet:${PATH}"
+          EOF
+
+          cat <<'EOF' > /opt/sdk-test-ctx/Dockerfile
+          FROM ubuntu:24.04
+
+          LABEL org.opencontainers.image.source="https://github.com/lbussell/dotnet-sdk"
+          LABEL org.opencontainers.image.description="Slim test-execution-only image for dotnet/sdk delta fan-out shards (v2)"
+
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+                ca-certificates \
+                curl \
+                git \
+                jq \
+                libgcc-s1 \
+                libicu74 \
+                libkrb5-3 \
+                libssl3t64 \
+                libstdc++6 \
+                python3 \
+                unzip \
+                zlib1g \
+                zstd \
+              && rm -rf /var/lib/apt/lists/* \
+              && git config --system --add safe.directory '*'
+
+          # Layer 1: Frozen offline test NuGet cache (changes rarely)
+          COPY test-nuget /opt/test-nuget
+
+          # Layer 2: TestAssets + Testpackages + template_feed + Helix-equivalent root files
+          COPY test-exec-files /opt/sdk-test-base/TestExecutionDirectoryFiles
+
+          # Layer 3: Slim built SDK + test runtimes + pre-built test assemblies ONLY (no stage-0, no .packages, no obj)
+          COPY test-bin /opt/sdk-test-base/artifacts/bin
+          COPY base-meta /opt/sdk-test-base/base-meta
+
+          ENV DOTNET_ROOT=/opt/sdk-test-base/artifacts/bin/redist/Debug/dotnet \
+              DOTNET_INSTALL_DIR=/opt/sdk-test-base/artifacts/bin/redist/Debug/dotnet \
+              DOTNET_NOLOGO=1 \
+              DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+              DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 \
+              DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0 \
+              DOTNET_MULTILEVEL_LOOKUP=0 \
+              PATH="/opt/sdk-test-base/artifacts/bin/redist/Debug/dotnet:${PATH}"
+          EOF
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        run: |
+          set -euo pipefail
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and push dotnet-sdk-v2-build:linux-x64 (zstd)
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          docker buildx build \
+            --file /opt/sdk-cache/Dockerfile \
+            --output "type=image,name=${BUILD_IMAGE},push=true,compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true" \
+            --provenance=false \
+            --sbom=false \
+            /opt/sdk-cache
+          T1=$(date +%s)
+          echo "Pushed ${BUILD_IMAGE} in $((T1 - T0))s"
+
+      - name: Build and push slim dotnet-sdk-v2-test:linux-x64 (zstd)
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          docker buildx build \
+            --file /opt/sdk-test-ctx/Dockerfile \
+            --output "type=image,name=${TEST_IMAGE},push=true,compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true" \
+            --provenance=false \
+            --sbom=false \
+            /opt/sdk-test-ctx
+          T1=$(date +%s)
+          echo "Pushed ${TEST_IMAGE} in $((T1 - T0))s"
+
+      - name: Inspect pushed GHCR image manifests and exact compressed layer sizes
+        run: |
+          set -euo pipefail
+          for IMG in "${BUILD_IMAGE}" "${TEST_IMAGE}"; do
+            echo "======================================================"
+            echo "IMAGE: ${IMG}"
+            echo "======================================================"
+            docker buildx imagetools inspect --raw "${IMG}" > /tmp/oci-manifest.json
+            python3 - <<'PY'
+          import json
+          with open("/tmp/oci-manifest.json", encoding="utf-8") as f:
+              m = json.load(f)
+          print(f"Manifest mediaType: {m.get('mediaType')}")
+          total = 0
+          for i, layer in enumerate(m.get("layers", [])):
+              sz = layer["size"]
+              total += sz
+              print(f"  Layer {i}: {sz/1024/1024:8.2f} MB  ({sz} bytes)  {layer['mediaType']}  {layer['digest'][:19]}")
+          print(f"TOTAL compressed size: {total/1024/1024:.2f} MB ({total/1024/1024/1024:.3f} GB)")
+          PY
+          done
+
+      - name: Cleanup bind mount and workspace symlinks
+        if: always()
+        run: |
+          rm -f "$GITHUB_WORKSPACE/.dotnet" "$GITHUB_WORKSPACE/artifacts" || true
+          sudo umount /__w/dotnet-sdk/dotnet-sdk || true
