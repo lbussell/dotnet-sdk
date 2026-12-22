@@ -12,6 +12,9 @@ import time
 from collections import defaultdict
 
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+
+
 def list_tests(dotnet_exe: str, dll_path: str, flt: str | None) -> list[str]:
     cmd = [dotnet_exe, "exec", dll_path, "--list-tests", "--ignore-exit-code", "8"]
     if flt:
@@ -19,18 +22,54 @@ def list_tests(dotnet_exe: str, dll_path: str, flt: str | None) -> list[str]:
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if proc.returncode not in (0, 8):
         raise RuntimeError(f"--list-tests failed (rc={proc.returncode}) for {dll_path}:\n{proc.stdout[-1000:]}")
+    clean_lines = [ANSI_RE.sub("", ln).rstrip("\r") for ln in proc.stdout.splitlines()]
     tests = []
-    in_list = False
-    for line in proc.stdout.splitlines():
-        if "The following Tests are available:" in line:
-            in_list = True
+    in_section = False
+    summary_total = None
+    for line in clean_lines:
+        stripped = line.strip()
+        lower = stripped.lower()
+        if lower.startswith("test run summary") or lower.startswith("test discovery summary"):
+            in_section = False
             continue
-        if in_list:
-            if not line.strip() or line.startswith("Test run summary:") or line.startswith("total:"):
-                in_list = False
+        m_tot = re.match(r"^total:\s*(\d+)$", lower)
+        if m_tot:
+            summary_total = int(m_tot.group(1))
+            continue
+        m_disc = re.match(r"^discovered\s+(\d+)\s+test", lower)
+        if m_disc:
+            summary_total = int(m_disc.group(1))
+            continue
+        if "the following tests are available" in lower:
+            in_section = True
+            continue
+        if in_section:
+            if not stripped:
                 continue
-            if line.startswith("    "):
-                tests.append(line.strip())
+            if line.startswith(" ") or line.startswith("\t"):
+                tests.append(stripped)
+            else:
+                in_section = False
+
+    if not tests:
+        for line in clean_lines:
+            stripped = line.strip()
+            lower = stripped.lower()
+            if lower.startswith("test run summary") or lower.startswith("test discovery summary"):
+                break
+            if not stripped:
+                continue
+            if (line.startswith("  ") or line.startswith("\t")) and not any(
+                lower.startswith(p)
+                for p in ("total:", "failed:", "succeeded:", "passed:", "skipped:", "duration:", "warning ", "info ", "error ")
+            ):
+                tests.append(stripped)
+
+    if flt is None and len(tests) == 0:
+        preview = "\n".join(clean_lines[:50])
+        raise RuntimeError(
+            f"[bijection] --list-tests parsed 0 tests for {dll_path} (summary_total={summary_total}). Raw output:\n{preview}"
+        )
     return tests
 
 

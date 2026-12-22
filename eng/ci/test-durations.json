@@ -9,26 +9,17 @@
   "defaultUnknownProjectSeconds": 45,
   "projects": {
     "src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests.csproj": {
-      "totalSeconds": 165,
+      "totalSeconds": 380,
       "classes": {
-        "Microsoft.NetCore.Analyzers.Performance.UnitTests.AvoidPotentiallyExpensiveCallWhenLoggingTests": 12,
-        "Microsoft.NetCore.Analyzers.Runtime.UnitTests.DisposeObjectsBeforeLosingScopeTests": 14,
-        "Microsoft.CodeQuality.Analyzers.QualityGuidelines.UnitTests.ValidateArgumentsOfPublicMethodsTests": 11,
-        "Microsoft.NetCore.Analyzers.Runtime.UnitTests.ForwardCancellationTokenToInvocationsTests": 10,
-        "Microsoft.CodeQuality.Analyzers.Maintainability.UnitTests.AvoidDeadConditionalCodeTests": 10,
-        "Microsoft.NetCore.Analyzers.Usage.UnitTests.PreferGenericOverloadsTests": 8,
-        "Microsoft.NetCore.Analyzers.Data.UnitTests.ReviewSQLQueriesForSecurityVulnerabilitiesTests_FlowAnalysis": 11,
-        "Microsoft.CodeQuality.Analyzers.ApiDesignGuidelines.UnitTests.IdentifiersShouldNotHaveIncorrectSuffixTests": 7,
-        "Microsoft.NetCore.Analyzers.Performance.UnitTests.PreferReadOnlySpanOverSpanTests": 7,
-        "Microsoft.CodeAnalysis.NetAnalyzers.UnitTests.Microsoft.CodeQuality.Analyzers.QualityGuidelines.AvoidMultipleEnumerationsTests": 7,
-        "Microsoft.NetCore.Analyzers.Runtime.UnitTests.AvoidRedundantRegexIsMatchBeforeMatchTests": 7,
-        "Microsoft.NetCore.Analyzers.Security.UnitTests.ReviewCodeForSqlInjectionVulnerabilitiesTests": 9,
-        "Microsoft.CodeQuality.Analyzers.ApiDesignGuidelines.UnitTests.ImplementIDisposableCorrectlyTests": 6,
-        "Microsoft.CodeQuality.Analyzers.Maintainability.UnitTests.AvoidUninstantiatedInternalClassesTests": 6,
-        "Microsoft.NetCore.Analyzers.Performance.UnitTests.DoNotGuardDictionaryRemoveByContainsKeyKeyTests": 5,
-        "Microsoft.NetCore.Analyzers.Security.UnitTests.DoNotUseInsecureCryptographicAlgorithmsTests": 5,
-        "Microsoft.NetCore.Analyzers.Performance.UnitTests.DoNotGuardSetAddOrRemoveByContainsTests": 5,
-        "Microsoft.NetCore.Analyzers.Runtime.UnitTests.DisposableFieldsShouldBeDisposedTests": 5
+        "Microsoft.CodeQuality.Analyzers.ApiDesignGuidelines.UnitTests": 85,
+        "Microsoft.NetCore.Analyzers.Runtime.UnitTests": 80,
+        "Microsoft.NetCore.Analyzers.Security.UnitTests": 75,
+        "Microsoft.NetCore.Analyzers.Performance.UnitTests": 40,
+        "Microsoft.NetFramework.Analyzers.UnitTests": 35,
+        "Microsoft.CodeQuality.Analyzers.Maintainability.UnitTests": 22,
+        "Microsoft.CodeQuality.Analyzers.QualityGuidelines.UnitTests": 18,
+        "Microsoft.NetCore.Analyzers.InteropServices.UnitTests": 12,
+        "Microsoft.NetCore.Analyzers.Usage.UnitTests": 10
       }
     },
     "test/dotnet.Tests/dotnet.Tests.csproj": {

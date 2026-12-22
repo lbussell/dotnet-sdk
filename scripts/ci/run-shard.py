@@ -210,6 +210,7 @@ def main() -> int:
     ap.add_argument("--skip-archive-tests", action="store_true")
     ap.add_argument("--non-root-user", default=None, help="Linux non-root user (e.g. ubuntu) to exec tests as")
     ap.add_argument("--offline-only", action="store_true", help="Force offline NuGet.config for all runs")
+    ap.add_argument("--assembly-timeout", type=int, default=360, help="Per-assembly timeout in seconds (default: 360)")
     args = ap.parse_args()
 
     os_name = {"Linux": "linux", "Windows": "windows", "Darwin": "macos"}[platform.system()]
@@ -355,24 +356,37 @@ def main() -> int:
 
         env = build_clean_env(os_name, dotnet_root, exec_dir, args.test_nuget_dir, args.desktop_msbuild)
         t0 = time.perf_counter()
-        print(f"\n=== [{idx+1}/{len(runs)}] {asm} ({label}) | offline={use_offline} | netfx={bool(use_netfx)} ===")
+        print(f"\n=== [{idx+1}/{len(runs)}] {asm} ({label}) | offline={use_offline} | netfx={bool(use_netfx)} ===", flush=True)
 
-        if os_name == "linux" and args.non_root_user:
-            script_path = os.path.join(results_dir, f"exec-{idx:02d}.sh")
-            with open(script_path, "w", encoding="utf-8", newline="\n") as sf:
-                sf.write("#!/usr/bin/env bash\nset -uo pipefail\n")
-                sf.write("exec env -i \\\n")
-                for k, v in env.items():
-                    sf.write(f"  {k}={shlex.quote(v)} \\\n")
-                sf.write("  " + " ".join(shlex.quote(a) for a in cmd) + "\n")
-            os.chmod(script_path, 0o755)
-            proc = subprocess.run(["su", "-s", "/bin/bash", args.non_root_user, "-c", script_path], cwd=exec_dir)
-        else:
-            proc = subprocess.run(cmd, env=env, cwd=exec_dir)
+        timed_out = False
+        try:
+            if os_name == "linux" and args.non_root_user:
+                script_path = os.path.join(results_dir, f"exec-{idx:02d}.sh")
+                with open(script_path, "w", encoding="utf-8", newline="\n") as sf:
+                    sf.write("#!/usr/bin/env bash\nset -uo pipefail\n")
+                    sf.write("exec env -i \\\n")
+                    for k, v in env.items():
+                        sf.write(f"  {k}={shlex.quote(v)} \\\n")
+                    sf.write("  " + " ".join(shlex.quote(a) for a in cmd) + "\n")
+                os.chmod(script_path, 0o755)
+                proc = subprocess.run(
+                    ["su", "-s", "/bin/bash", args.non_root_user, "-c", script_path],
+                    cwd=exec_dir,
+                    timeout=args.assembly_timeout,
+                )
+            else:
+                proc = subprocess.run(cmd, env=env, cwd=exec_dir, timeout=args.assembly_timeout)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            rc = 124
+            print(f"  TIMEOUT after {args.assembly_timeout}s in {asm} ({label})", file=sys.stderr, flush=True)
 
         dt = time.perf_counter() - t0
         trx_info = parse_trx(trx_path)
-        rc = proc.returncode
+        if timed_out:
+            trx_info["failed"] += 1
+            trx_info["failures"].append({"class": asm, "test": "<timeout>", "message": f"Exceeded {args.assembly_timeout}s timeout"})
         if rc != 0:
             overall_rc = rc
 
