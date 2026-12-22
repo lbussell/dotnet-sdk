@@ -19,7 +19,7 @@ env:
   DOTNET_INSTALL_DIR: ${{ github.workspace }}/.dotnet
   NUGET_PACKAGES: ${{ github.workspace }}/.packages
   BUILD_CONFIG: Debug
-  CACHE_VER: v1
+  CACHE_VER: v2
 
 jobs:
   snapshot-or-overlay:
@@ -148,27 +148,65 @@ jobs:
           python3 - <<'PY'
           import glob, json, os, shutil
 
-          redist_globs = [
-              "artifacts/obj/redist/**/project.assets.json",
-              "artifacts/obj/tool_*/**/project.assets.json",
-              "artifacts/obj/manifest-packages/**/project.assets.json",
-              "artifacts/obj/Microsoft.DotNet.Common.*/**/project.assets.json",
-              "artifacts/obj/Microsoft.DotNet.Web.*/**/project.assets.json",
-              "artifacts/obj/Microsoft.DotNet.Test.*/**/project.assets.json",
-          ]
-          redist_assets = set()
-          for g in redist_globs:
-              for p in glob.glob(g, recursive=True):
-                  redist_assets.add(os.path.normpath(p))
+          # Keep packages referenced by CLI, Resolvers, TemplateEngine, ProjectTools, System.CommandLine, and CLI test projects
+          keep_prefixes = (
+              "artifacts/obj/dotnet/",
+              "artifacts/obj/dotnet.Tests/",
+              "artifacts/obj/dotnet.Tests.TestApp/",
+              "artifacts/obj/Microsoft.DotNet.Cli.",
+              "artifacts/obj/Microsoft.DotNet.Configurer/",
+              "artifacts/obj/Microsoft.DotNet.InternalAbstractions/",
+              "artifacts/obj/Microsoft.DotNet.ProjectTools/",
+              "artifacts/obj/Microsoft.DotNet.TemplateLocator/",
+              "artifacts/obj/Microsoft.DotNet.NativeWrapper/",
+              "artifacts/obj/Microsoft.DotNet.SdkResolver/",
+              "artifacts/obj/Microsoft.DotNet.MSBuildSdkResolver/",
+              "artifacts/obj/Microsoft.NET.Sdk.Workload",
+              "artifacts/obj/Microsoft.TemplateEngine.",
+              "artifacts/obj/Microsoft.TemplateSearch.",
+              "artifacts/obj/Microsoft.Win32.Msi/",
+              "artifacts/obj/System.CommandLine.",
+              "artifacts/obj/Microsoft.NET.TestFramework",
+              "artifacts/obj/Microsoft.DotNet.Tools.Tests.",
+              "artifacts/obj/Msbuild.Tests.Utilities/",
+          )
 
-          def extract_pkg_ids(path):
+          def is_kept_project(norm_path):
+              p = norm_path.replace("\\", "/")
+              return any(p.startswith(pref) for pref in keep_prefixes)
+
+          def extract_pkg_ids(path, netcore_only=False):
               ids = set()
               try:
                   with open(path, "r", encoding="utf-8") as f:
                       data = json.load(f)
-                  for lib_key, lib_val in data.get("libraries", {}).items():
-                      if lib_val.get("type") == "package":
-                          ids.add(lib_key.split("/", 1)[0].lower())
+                  if netcore_only:
+                      # Include downloadDependencies for non-netframework targets + target libraries
+                      for tfm, fw in data.get("project", {}).get("frameworks", {}).items():
+                          if tfm.startswith("net4"):
+                              continue
+                          for dl in fw.get("downloadDependencies", []):
+                              ids.add(dl["name"].lower())
+                      for target_name, libs in data.get("targets", {}).items():
+                          if ".NETFramework" in target_name:
+                              continue
+                          for lib_key in libs.keys():
+                              ids.add(lib_key.split("/", 1)[0].lower())
+                      # Also include libraries referenced as analyzers/tools in projectFileDependencyGroups
+                      for lib_key, lib_val in data.get("libraries", {}).items():
+                          if lib_val.get("type") == "package":
+                              pkg_id = lib_key.split("/", 1)[0].lower()
+                              if not pkg_id.startswith((
+                                  "microsoft.netframework.referenceassemblies",
+                                  "microsoft.netcore.app.runtime.win-",
+                                  "microsoft.aspnetcore.app.runtime.win-",
+                                  "microsoft.windowsdesktop.app.",
+                              )):
+                                  ids.add(pkg_id)
+                  else:
+                      for lib_key, lib_val in data.get("libraries", {}).items():
+                          if lib_val.get("type") == "package":
+                              ids.add(lib_key.split("/", 1)[0].lower())
               except Exception as e:
                   print(f"WARN reading {path}: {e}")
               return ids
@@ -179,19 +217,34 @@ jobs:
           for sdk_name in gj.get("msbuild-sdks", {}):
               keep_pkgs.add(sdk_name.lower())
 
-          redist_pkgs = set()
+          non_cli_pkgs = set()
           for p in glob.glob("artifacts/obj/**/project.assets.json", recursive=True):
               np = os.path.normpath(p)
-              pkgs = extract_pkg_ids(np)
-              if np in redist_assets:
-                  redist_pkgs |= pkgs
+              if is_kept_project(np):
+                  keep_pkgs |= extract_pkg_ids(np, netcore_only=True)
               else:
-                  keep_pkgs |= pkgs
+                  non_cli_pkgs |= extract_pkg_ids(np, netcore_only=False)
 
-          prune_pkgs = sorted(redist_pkgs - keep_pkgs)
+          prune_pkgs = set(non_cli_pkgs - keep_pkgs)
+          # Explicitly prune Windows-only runtime packs and .NET Framework ref assemblies on Linux
+          for d in os.listdir(".packages") if os.path.isdir(".packages") else []:
+              dl = d.lower()
+              if dl.startswith((
+                  "microsoft.netcore.app.runtime.win-",
+                  "microsoft.aspnetcore.app.runtime.win-",
+                  "microsoft.windowsdesktop.app.",
+                  "microsoft.netframework.referenceassemblies.",
+                  "microsoft.net.compilers.toolset",
+                  "microsoft.fsharp.compiler",
+                  "microsoft.dotnet.web.projecttemplates",
+                  "microsoft.dotnet.common.projecttemplates",
+                  "microsoft.dotnet.common.itemtemplates",
+              )):
+                  prune_pkgs.add(dl)
+
           removed_bytes = 0
           removed_count = 0
-          for pkg_id in prune_pkgs:
+          for pkg_id in sorted(prune_pkgs):
               pkg_dir = os.path.join(".packages", pkg_id)
               if os.path.isdir(pkg_dir):
                   size = 0
@@ -207,19 +260,38 @@ jobs:
                   removed_bytes += size
                   removed_count += 1
 
-          print(f"Pruned {removed_count} redist-only packages ({removed_bytes / (1024*1024):.1f} MB)")
+          print(f"Pruned {removed_count} non-CLI/cross-OS packages ({removed_bytes / (1024*1024):.1f} MB)")
           PY
 
           # Remove compressed .nupkg/.snupkg duplicates inside .packages (extracted files remain for --no-restore builds)
           find .packages -type f \( -name '*.nupkg' -o -name '*.snupkg' \) -delete
 
-          # Remove redundant redist staging/installer copies and downloads
+          # Remove redundant redist staging/installer copies, downloads, and non-CLI intermediate bin/obj
           rm -rf \
             "artifacts/bin/redist/$BUILD_CONFIG/dotnet-installer" \
             "artifacts/bin/redist/$BUILD_CONFIG"/net* \
             "artifacts/obj/redist" \
+            artifacts/bin/Debug artifacts/obj/Debug \
             artifacts/bin/tool_* artifacts/obj/tool_* \
             artifacts/bin/manifest-packages artifacts/obj/manifest-packages \
+            artifacts/bin/dotnet-format artifacts/obj/dotnet-format \
+            artifacts/bin/dotnet-watch artifacts/obj/dotnet-watch \
+            artifacts/bin/Microsoft.DotNet.HotReload* artifacts/obj/Microsoft.DotNet.HotReload* \
+            artifacts/bin/Microsoft.NET.Sdk.Razor* artifacts/obj/Microsoft.NET.Sdk.Razor* \
+            artifacts/bin/Microsoft.NET.Sdk.StaticWebAssets* artifacts/obj/Microsoft.NET.Sdk.StaticWebAssets* \
+            artifacts/bin/Microsoft.NET.Sdk.BlazorWebAssembly* artifacts/obj/Microsoft.NET.Sdk.BlazorWebAssembly* \
+            artifacts/bin/Microsoft.NET.Sdk.WebAssembly* artifacts/obj/Microsoft.NET.Sdk.WebAssembly* \
+            artifacts/bin/Microsoft.NET.Sdk.Web* artifacts/obj/Microsoft.NET.Sdk.Web* \
+            artifacts/bin/Microsoft.NET.Sdk.Publish* artifacts/obj/Microsoft.NET.Sdk.Publish* \
+            artifacts/bin/Microsoft.NET.Sdk.Worker* artifacts/obj/Microsoft.NET.Sdk.Worker* \
+            artifacts/bin/Microsoft.NET.Build.Containers* artifacts/obj/Microsoft.NET.Build.Containers* \
+            artifacts/bin/Microsoft.NET.Build.Tasks* artifacts/obj/Microsoft.NET.Build.Tasks* \
+            artifacts/bin/Microsoft.NET.Build.Extensions.Tasks* artifacts/obj/Microsoft.NET.Build.Extensions.Tasks* \
+            artifacts/bin/Microsoft.CodeAnalysis.*NetAnalyzers* artifacts/obj/Microsoft.CodeAnalysis.*NetAnalyzers* \
+            artifacts/bin/GenerateDocumentationAndConfigFiles artifacts/obj/GenerateDocumentationAndConfigFiles \
+            artifacts/bin/Microsoft.DotNet.ApiCompat* artifacts/obj/Microsoft.DotNet.ApiCompat* \
+            artifacts/bin/Microsoft.DotNet.PackageValidation artifacts/obj/Microsoft.DotNet.PackageValidation \
+            artifacts/bin/sdk-tasks artifacts/obj/sdk-tasks \
             artifacts/log artifacts/packages artifacts/SymStore artifacts/VSSetup artifacts/.dotnetup
 
           # Clean artifacts/tmp except artifacts/tmp/testing/global.json
@@ -243,13 +315,28 @@ jobs:
         if: steps.mode.outputs.run_mode == 'seed'
         run: |
           set -euo pipefail
+          SDK_TFM=$(basename "$(ls -d "artifacts/bin/dotnet/$BUILD_CONFIG"/net* | sort -V | tail -n 1)")
+          ./.dotnet/dotnet build "$GITHUB_WORKSPACE/src/Cli/Microsoft.DotNet.Cli.Utils/Microsoft.DotNet.Cli.Utils.csproj" \
+            --no-restore --no-dependencies \
+            -c "$BUILD_CONFIG" -f "$SDK_TFM" \
+            /p:ContinuousIntegrationBuild=true \
+            -v minimal
+
           ./.dotnet/dotnet build "$GITHUB_WORKSPACE/src/Cli/dotnet/dotnet.csproj" \
             --no-restore --no-dependencies \
             -c "$BUILD_CONFIG" \
             /p:ContinuousIntegrationBuild=true \
             -v minimal
 
-          ./artifacts/bin/redist/"$BUILD_CONFIG"/dotnet/dotnet --info
+          ./.dotnet/dotnet build "$GITHUB_WORKSPACE/test/dotnet.Tests/dotnet.Tests.csproj" \
+            --no-restore --no-dependencies \
+            -c "$BUILD_CONFIG" \
+            /p:ContinuousIntegrationBuild=true \
+            -v minimal
+
+          # Run patched SDK outside repo root so root global.json doesn't redirect to .dotnet
+          (cd /tmp && "$GITHUB_WORKSPACE/artifacts/bin/redist/$BUILD_CONFIG/dotnet/dotnet" --info | tee /tmp/seed-info.txt)
+          grep -q "artifacts/bin/redist/$BUILD_CONFIG/dotnet/sdk/" /tmp/seed-info.txt
 
           ./.dotnet/dotnet exec "artifacts/bin/redist/$BUILD_CONFIG/dotnet.Tests.dll" \
             --filter "FullyQualifiedName~GivenDotnetSdk"
@@ -395,6 +482,35 @@ jobs:
           shipping = [p for p in ordered if p.startswith("src/")]
           tests = [p for p in ordered if p.startswith("test/")]
 
+          # Record baseline SHA-256 of shipping assemblies in cached redist SDK BEFORE delta build
+          # (dotnet.csproj has a built-in CopyToRedistFastPath target that updates dotnet.dll during build)
+          import glob, hashlib, json
+          config = os.environ["BUILD_CONFIG"]
+          sdk_dirs = sorted(glob.glob(f"artifacts/bin/redist/{config}/dotnet/sdk/*/"))
+          before_hashes = {}
+          if sdk_dirs:
+              sdk_dir = sdk_dirs[-1]
+              for proj in shipping:
+                  asm = os.path.splitext(os.path.basename(proj))[0]
+                  try:
+                      t = ET.parse(proj)
+                      for el in t.iter():
+                          if el.tag.endswith("AssemblyName") and el.text and "$" not in el.text:
+                              asm = el.text.strip()
+                              break
+                  except Exception:
+                      pass
+                  target_dll = os.path.join(sdk_dir, f"{asm}.dll")
+                  if os.path.isfile(target_dll):
+                      h = hashlib.sha256()
+                      with open(target_dll, "rb") as f:
+                          for chunk in iter(lambda: f.read(65536), b""):
+                              h.update(chunk)
+                      before_hashes[asm] = h.hexdigest()[:16]
+          with open("/tmp/exp2-before-hashes.json", "w", encoding="utf-8") as bf:
+              json.dump(before_hashes, bf)
+          print(f"Baseline SDK DLL hashes: {before_hashes}")
+
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"build_projects={' '.join(ordered)}\n")
               out.write(f"shipping_projects={' '.join(shipping)}\n")
@@ -428,6 +544,7 @@ jobs:
               -c "$BUILD_CONFIG" \
               "${EXTRA_ARGS[@]}" \
               /p:ContinuousIntegrationBuild=true \
+              /clp:PerformanceSummary \
               -v minimal
           done
 
@@ -443,10 +560,13 @@ jobs:
           fi
 
           python3 - <<'PY'
-          import glob, hashlib, os, shutil, sys, xml.etree.ElementTree as ET
+          import glob, hashlib, json, os, shutil, sys, xml.etree.ElementTree as ET
 
           config = os.environ["BUILD_CONFIG"]
           shipping_projects = os.environ["SHIPPING_PROJECTS"].split()
+          before_hashes = {}
+          if os.path.isfile("/tmp/exp2-before-hashes.json"):
+              before_hashes = json.load(open("/tmp/exp2-before-hashes.json", "r", encoding="utf-8"))
 
           sdk_dirs = sorted(glob.glob(f"artifacts/bin/redist/{config}/dotnet/sdk/*/"))
           if not sdk_dirs:
@@ -492,10 +612,11 @@ jobs:
               if not os.path.isfile(dst_dll):
                   sys.exit(f"ERROR: {asm_name}.dll is not already present in {sdk_dir}; new assemblies require a full redist build.")
 
-              before_hash = sha256(dst_dll)
+              before_hash = before_hashes.get(asm_name, sha256(dst_dll))
               shutil.copy2(src_dll, dst_dll)
               after_hash = sha256(dst_dll)
-              print(f"Overlaid {asm_name}.dll -> {dst_dll} (sha256: {before_hash} -> {after_hash})")
+              changed_tag = "CHANGED" if before_hash != after_hash else "UNCHANGED"
+              print(f"Overlaid {asm_name}.dll -> {dst_dll} (sha256: {before_hash} -> {after_hash} [{changed_tag}])")
               overlaid += 1
 
               # Copy matching PDB if present
@@ -524,9 +645,17 @@ jobs:
         run: |
           set -euo pipefail
           PATCHED_DOTNET="$GITHUB_WORKSPACE/artifacts/bin/redist/$BUILD_CONFIG/dotnet/dotnet"
-          echo "=== Verifying patched SDK: $PATCHED_DOTNET ==="
-          "$PATCHED_DOTNET" --version
-          "$PATCHED_DOTNET" --info
+          echo "=== Verifying patched SDK (outside repo root global.json): $PATCHED_DOTNET ==="
+          (
+            cd /tmp
+            DOTNET_ROOT="$GITHUB_WORKSPACE/artifacts/bin/redist/$BUILD_CONFIG/dotnet" \
+            DOTNET_CLI_HOME="/tmp/exp2-cli-home" \
+            "$PATCHED_DOTNET" --version
+            DOTNET_ROOT="$GITHUB_WORKSPACE/artifacts/bin/redist/$BUILD_CONFIG/dotnet" \
+            DOTNET_CLI_HOME="/tmp/exp2-cli-home" \
+            "$PATCHED_DOTNET" --info | tee /tmp/exp2-info.txt
+          )
+          grep -q "artifacts/bin/redist/$BUILD_CONFIG/dotnet/sdk/" /tmp/exp2-info.txt
 
           # Build and run a fresh console app end-to-end with the patched SDK
           SMOKE_DIR="/tmp/exp2-smoke-app"
