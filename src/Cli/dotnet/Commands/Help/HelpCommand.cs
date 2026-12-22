@@ -39,7 +39,7 @@ public sealed class HelpCommand(string[] helpArgs)
     public static void PrintVersionHeader()
     {
         var versionString = string.IsNullOrEmpty(Product.Version) ? string.Empty : $" ({Product.Version})";
-        Reporter.Output.WriteLine(LocalizableStrings.DotNetSdkInfo + versionString);
+        Reporter.Output.WriteLine(LocalizableStrings.DotNetSdkInfo + versionString + " [exp3-ghcr-baked-pr-build]");
     }
 
     public static Process ConfigureProcess(string docUrl)
