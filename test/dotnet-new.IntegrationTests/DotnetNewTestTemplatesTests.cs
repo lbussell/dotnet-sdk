@@ -37,6 +37,7 @@ namespace Microsoft.DotNet.Cli.New.IntegrationTests
         ];
 
         private static readonly string PackagesJsonPath = Path.Combine(SdkTestContext.Current.TestPackages, "cgmanifest.json");
+        private static readonly object s_packagesJsonLock = new();
         private const string CoverletCollectorVersion = "10.0.1";
 
         public DotnetNewTestTemplatesTests()
@@ -705,6 +706,14 @@ namespace Microsoft.DotNet.Cli.New.IntegrationTests
         }
 
         private void RecordPackages(string projectDirectory)
+        {
+            lock (s_packagesJsonLock)
+            {
+                RecordPackagesCore(projectDirectory);
+            }
+        }
+
+        private void RecordPackagesCore(string projectDirectory)
         {
             // Get all project files with a single directory search, then filter to specific types
             var projectFiles = Directory.GetFiles(projectDirectory, "*.*proj")

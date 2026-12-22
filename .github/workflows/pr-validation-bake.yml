@@ -1,0 +1,935 @@
+name: "PR Validation: Bake Multi-OS Base Snapshots"
+
+on:
+  push:
+    branches:
+      - 'exp/gha-pr-validation-base'
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Comma-separated platforms to bake: linux,windows,macos (default: all)"
+        required: false
+        default: "linux,windows,macos"
+      macos_runner:
+        description: "macOS runner label (macos-15-intel on Free tier; macos-26 on org/Enterprise)"
+        required: false
+        default: "macos-15-intel"
+      tag:
+        description: "Snapshot tag suffix (default: main)"
+        required: false
+        default: "main"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  DOTNET_CLI_TELEMETRY_SESSIONID: gha-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
+  DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: "0"
+  DOTNET_SYSTEM_NET_SECURITY_NOREVOCATIONCHECKBYDEFAULT: "true"
+  BUILD_CONFIG: Release
+  PINNED_SOURCE_REVISION_ID: "0000000000000000000000000000000000000000"
+  ORAS_VERSION: "1.2.2"
+  NODE_VERSION: "22.22.3"
+
+jobs:
+  # ============================================================================
+  # LINUX x64: Dual GHCR OCI images (build-base + pre-chowned slim test-base)
+  # ============================================================================
+  bake-linux:
+    if: ${{ contains(inputs.platforms || 'linux,windows,macos', 'linux') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BUILD_IMAGE: ghcr.io/${{ github.repository_owner }}/dotnet-sdk-pr-build:linux-x64-${{ inputs.tag || 'main' }}
+      TEST_IMAGE: ghcr.io/${{ github.repository_owner }}/dotnet-sdk-pr-test:linux-x64-${{ inputs.tag || 'main' }}
+      CANON_WS: /__w/dotnet-sdk/dotnet-sdk
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prepare canonical container path and free runner disk
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/swift /usr/local/.ghcup /usr/share/dotnet || true
+          df -h /
+          sudo mkdir -p /opt/sdk-cache/dotnet /opt/sdk-cache/packages /opt/sdk-cache/artifacts /opt/sdk-cache/base-meta /opt/test-nuget /__w/dotnet-sdk/dotnet-sdk
+          sudo chown -R "$(id -u):$(id -g)" /opt/sdk-cache /opt/test-nuget /__w
+          sudo mount --bind "$GITHUB_WORKSPACE" "$CANON_WS"
+          rm -rf "$CANON_WS/.dotnet" "$CANON_WS/.packages" "$CANON_WS/artifacts"
+          ln -s /opt/sdk-cache/dotnet "$CANON_WS/.dotnet"
+          ln -s /opt/sdk-cache/packages "$CANON_WS/.packages"
+          ln -s /opt/sdk-cache/artifacts "$CANON_WS/artifacts"
+
+      - name: Bootstrap .dotnet (with 6.0-12.0 test runtimes) and restore all projects
+        run: |
+          set -euo pipefail
+          cd "$CANON_WS"
+          T0=$(date +%s)
+          export DOTNET_INSTALL_DIR="/opt/sdk-cache/dotnet"
+          export NUGET_PACKAGES="/opt/sdk-cache/packages/"
+          export DOTNET_INSTALL_TEST_RUNTIMES=true
+
+          # Bootstrap SDK + all 6.0-12.0 test runtimes via repo toolset script
+          bash eng/common/build.sh --restore -c "$BUILD_CONFIG" \
+            /p:Projects="$CANON_WS/eng/ci/RestoreRedist.proj" \
+            /p:SkipUsingCrossgen=true \
+            /p:SkipBuildingInstallers=true \
+            /p:SkipBuildingArchives=true \
+            /p:_ShouldPublishDotnetAot=false \
+            /p:EnableXlfLocalization=false \
+            /p:NuGetAudit=false \
+            /p:EnableSourceControlManagerQueries=false \
+            /p:EnableSourceLink=false \
+            /p:SourceRevisionId="$PINNED_SOURCE_REVISION_ID"
+
+          # Restore 100% of active Linux test projects (AllPrTests.proj)
+          /opt/sdk-cache/dotnet/dotnet restore eng/ci/AllPrTests.proj \
+            /p:Configuration="$BUILD_CONFIG" \
+            /p:RepoRoot="$CANON_WS/" \
+            /p:NuGetAudit=false \
+            /p:EnableXlfLocalization=false \
+            /p:EnableSourceControlManagerQueries=false \
+            /p:EnableSourceLink=false \
+            /p:SourceRevisionId="$PINNED_SOURCE_REVISION_ID" \
+            /tl:off /v:minimal
+
+          echo "Bootstrap + full restore elapsed: $(($(date +%s) - T0))s"
+
+      - name: Normalize tracked source mtimes to base_epoch
+        run: |
+          set -euo pipefail
+          python3 "$CANON_WS/scripts/ci/restore-mtimes.py" \
+            --mode normalize \
+            --repo-root "$CANON_WS" \
+            --state /opt/sdk-cache/base-meta/base-state.json
+
+      - name: Build redist.csproj and ALL active Linux PR test projects (Release, analyzers ON)
+        run: |
+          set -euo pipefail
+          cd "$CANON_WS"
+          T0=$(date +%s)
+          export DOTNET_ROOT="/opt/sdk-cache/dotnet"
+          export DOTNET_INSTALL_DIR="/opt/sdk-cache/dotnet"
+          export NUGET_PACKAGES="/opt/sdk-cache/packages/"
+          export PATH="/opt/sdk-cache/dotnet:$PATH"
+
+          COMMON_PROPS=(
+            -c "$BUILD_CONFIG"
+            --no-restore
+            /graph /m /nr:false /nologo /tl:off /v:minimal /clp:Summary
+            /warnaserror "/warnnotaserror:NU1901;NU1902;NU1903;NU1904"
+            "/p:AdditionalWarningsNotAsErrors=NU1901%3BNU1902%3BNU1903%3BNU1904"
+            /p:SkipUsingCrossgen=true
+            /p:SkipBuildingInstallers=true
+            /p:SkipBuildingArchives=true
+            /p:EnableDefaultArtifacts=false
+            /p:_ShouldPublishDotnetAot=false
+            /p:EnableXlfLocalization=false
+            /p:NuGetAudit=false
+            /p:EnableSourceControlManagerQueries=false
+            /p:EnableSourceLink=false
+            /p:SourceRevisionId="$PINNED_SOURCE_REVISION_ID"
+            /p:ContinuousIntegrationBuild=false
+            /p:TreatWarningsAsErrors=true
+            /p:RepoRoot="$CANON_WS/"
+          )
+
+          echo "=== 1. Building redist.csproj ==="
+          /opt/sdk-cache/dotnet/dotnet build src/Layout/redist/redist.csproj "${COMMON_PROPS[@]}"
+
+          echo "=== 2. Building ALL 68 active Linux test projects (AllPrTests.proj) ==="
+          /opt/sdk-cache/dotnet/dotnet build eng/ci/AllPrTests.proj "${COMMON_PROPS[@]}"
+
+          /opt/sdk-cache/dotnet/dotnet build-server shutdown || true
+          echo "Full Release build elapsed: $(($(date +%s) - T0))s"
+
+      - name: Discover test DLLs, stage TestExecutionDirectoryFiles, and warm /opt/test-nuget
+        run: |
+          set -euo pipefail
+          cd "$CANON_WS"
+          T0=$(date +%s)
+
+          python3 scripts/ci/discover-test-dlls.py \
+            --repo-root "$CANON_WS" \
+            --config "$BUILD_CONFIG" \
+            --os linux \
+            --out /opt/sdk-cache/base-meta/test-dlls.json \
+            --strict
+
+          python3 scripts/ci/stage-test-exec-files.py \
+            --repo-root "$CANON_WS" \
+            --config "$BUILD_CONFIG" \
+            --out /opt/sdk-cache/test-exec-files
+
+          # Pre-seed /opt/test-nuget with core test packages from repo .packages
+          for pkg in newtonsoft.json mstest mstest.sdk mstest.testframework mstest.testadapter mstest.analyzers \
+                     microsoft.net.test.sdk microsoft.testplatform.testhost microsoft.testplatform.objectmodel \
+                     microsoft.testing.platform microsoft.testing.platform.msbuild microsoft.testing.extensions.trxreport \
+                     microsoft.testing.extensions.trxreport.abstractions microsoft.testing.extensions.codecoverage \
+                     microsoft.codecoverage xunit xunit.core xunit.assert xunit.extensibility.core \
+                     xunit.extensibility.execution xunit.abstractions xunit.runner.visualstudio netstandard.library \
+                     microsoft.aspnetcore.components.webassembly microsoft.aspnetcore.components.webassembly.devserver \
+                     microsoft.aspnetcore.components.webassembly.server microsoft.aspnetcore.components.webassembly.build; do
+            if [ -d "/opt/sdk-cache/packages/$pkg" ]; then
+              cp -a "/opt/sdk-cache/packages/$pkg" "/opt/test-nuget/"
+            fi
+          done
+
+          # Warm /opt/test-nuget by running fast representative slices of Build, dotnet, SWA, BlazorWasm
+          cat > /tmp/warm-plan.json <<'EOF'
+          {
+            "matrix": {
+              "include": [{
+                "id": "warm",
+                "runs": [
+                  {
+                    "project": "test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj",
+                    "assemblyName": "Microsoft.NET.Build.Tests",
+                    "label": "warm-build",
+                    "filter": "FullyQualifiedName~GivenThatWeWantToBuildALibrary.It_builds_the_library|FullyQualifiedName~GivenThatWeWantToFloatWarningLevels.It_always_accepts_user_defined_WarningLevel"
+                  },
+                  {
+                    "project": "test/dotnet.Tests/dotnet.Tests.csproj",
+                    "assemblyName": "dotnet.Tests",
+                    "label": "warm-dotnet",
+                    "filter": "FullyQualifiedName~GivenWorkloadManifestUpdater.|FullyQualifiedName~GivenDotnetBuildBuildsCsproj.It_resolves_analyzers_targeting_multiple_roslyn_versions"
+                  },
+                  {
+                    "project": "test/Microsoft.NET.Sdk.StaticWebAssets.Tests/Microsoft.NET.Sdk.StaticWebAssets.Tests.csproj",
+                    "assemblyName": "Microsoft.NET.Sdk.StaticWebAssets.Tests",
+                    "label": "warm-swa",
+                    "filter": "FullyQualifiedName~StaticWebAssetsIntegrationTest.Build_DiscoversStaticWebAssetsBasedOnDefaultPattern"
+                  },
+                  {
+                    "project": "test/Microsoft.NET.Sdk.BlazorWebAssembly.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.Tests.csproj",
+                    "assemblyName": "Microsoft.NET.Sdk.BlazorWebAssembly.Tests",
+                    "label": "warm-blazor",
+                    "filter": "FullyQualifiedName~WasmBuildIntegrationTest.Build_Works"
+                  }
+                ]
+              }]
+            }
+          }
+          EOF
+
+          python3 scripts/ci/run-shard.py \
+            --plan-json /tmp/warm-plan.json \
+            --test-dlls-json /opt/sdk-cache/base-meta/test-dlls.json \
+            --base-root /opt/sdk-cache \
+            --dotnet-root "/opt/sdk-cache/artifacts/bin/redist/${BUILD_CONFIG}/dotnet" \
+            --test-exec-template /opt/sdk-cache/test-exec-files \
+            --test-exec-dir /tmp/bake-warm-exec \
+            --test-nuget-dir /opt/test-nuget \
+            --results-dir /tmp/bake-warm-trx \
+            --summary-out /tmp/bake-warm-summary.json \
+            --shard-id warm
+
+          "/opt/sdk-cache/artifacts/bin/redist/${BUILD_CONFIG}/dotnet/dotnet" build-server shutdown || true
+          rm -rf /tmp/bake-warm-exec /tmp/bake-warm-trx /tmp/warm-plan.json
+          echo "Staged + warmed /opt/test-nuget ($(du -sh /opt/test-nuget | cut -f1)) in $(($(date +%s) - T0))s"
+
+      - name: Trim build-base bloat and verify no-op incremental MSBuild
+        run: |
+          set -euo pipefail
+          cd "$CANON_WS"
+
+          python3 - "$BUILD_CONFIG" <<'PY'
+          import glob, os, re, shutil, sys
+
+          config = sys.argv[1]
+          pkg_root = "/opt/sdk-cache/packages"
+
+          keep_nupkgs = set()
+          for inp in glob.glob(f"/opt/sdk-cache/artifacts/obj/redist/{config}/*/incremental-layout/*.inputs"):
+              with open(inp, "r", encoding="utf-8", errors="ignore") as f:
+                  for line in f:
+                      for m in re.finditer(r"(/opt/sdk-cache/packages/[^|\s]+\.nupkg)", line):
+                          keep_nupkgs.add(os.path.normpath(m.group(1)))
+
+          del_nupkg = 0
+          for dp, _, files in os.walk(pkg_root):
+              if "/contentfiles/" in dp.replace("\\", "/").lower():
+                  continue
+              for fn in files:
+                  if fn.endswith((".nupkg", ".snupkg")):
+                      full = os.path.normpath(os.path.join(dp, fn))
+                      if full not in keep_nupkgs:
+                          try:
+                              del_nupkg += os.path.getsize(full)
+                              os.remove(full)
+                          except OSError:
+                              pass
+
+          # Strip unused cross-OS packages while keeping 3 win-* hostfxr.dll files needed by SdkResolver
+          del_cross = 0
+          for name in os.listdir(pkg_root):
+              nl = name.lower()
+              full = os.path.join(pkg_root, name)
+              if not os.path.isdir(full):
+                  continue
+              if nl.startswith("microsoft.wixtoolset.") or any(tok in nl for tok in (".osx-", ".android-", ".ios-", ".maccatalyst-", ".tvos-")):
+                  for dp, _, fs in os.walk(full):
+                      for f in fs:
+                          try: del_cross += os.path.getsize(os.path.join(dp, f))
+                          except OSError: pass
+                  shutil.rmtree(full, ignore_errors=True)
+              elif ".win-" in nl and (nl.startswith("microsoft.netcore.app.runtime.") or nl.startswith("microsoft.windowsdesktop.")):
+                  for dp, _, fs in os.walk(full):
+                      for f in fs:
+                          if f.lower() == "hostfxr.dll":
+                              continue
+                          fp = os.path.join(dp, f)
+                          try:
+                              del_cross += os.path.getsize(fp)
+                              os.remove(fp)
+                          except OSError:
+                              pass
+
+          # Strip duplicate downlevel runtimes from stage-0 .dotnet/shared (all 6.0-12.0 remain in redist/Release/dotnet/shared!)
+          del_stage0 = 0
+          stage0_shared = "/opt/sdk-cache/dotnet/shared"
+          if os.path.isdir(stage0_shared):
+              for fx in os.listdir(stage0_shared):
+                  fx_dir = os.path.join(stage0_shared, fx)
+                  if not os.path.isdir(fx_dir):
+                      continue
+                  for ver in os.listdir(fx_dir):
+                      if not ver.startswith("12."):
+                          vdir = os.path.join(fx_dir, ver)
+                          for dp, _, fs in os.walk(vdir):
+                              for f in fs:
+                                  try: del_stage0 += os.path.getsize(os.path.join(dp, f))
+                                  except OSError: pass
+                          shutil.rmtree(vdir, ignore_errors=True)
+
+          # Strip transient logs/TestResults
+          for p in ("/opt/sdk-cache/artifacts/log", "/opt/sdk-cache/artifacts/TestResults"):
+              shutil.rmtree(p, ignore_errors=True)
+
+          print(f"Trimmed: nupkgs={del_nupkg/1e6:.1f}MB, cross-os={del_cross/1e6:.1f}MB, stage0-dups={del_stage0/1e6:.1f}MB")
+          PY
+
+          # Self-verify incremental no-op redist.csproj AFTER trimming
+          export DOTNET_ROOT="/opt/sdk-cache/dotnet"
+          export NUGET_PACKAGES="/opt/sdk-cache/packages/"
+          /opt/sdk-cache/dotnet/dotnet build src/Layout/redist/redist.csproj \
+            -c "$BUILD_CONFIG" --no-restore /graph /m /nr:false /nologo /tl:off /v:minimal /clp:Summary \
+            /p:SkipUsingCrossgen=true /p:SkipBuildingInstallers=true /p:SkipBuildingArchives=true \
+            /p:EnableDefaultArtifacts=false /p:_ShouldPublishDotnetAot=false /p:EnableXlfLocalization=false \
+            /p:NuGetAudit=false /p:EnableSourceControlManagerQueries=false /p:EnableSourceLink=false \
+            /p:SourceRevisionId="$PINNED_SOURCE_REVISION_ID" /p:RepoRoot="$CANON_WS/"
+          /opt/sdk-cache/dotnet/dotnet build-server shutdown || true
+
+      - name: Record SHA256 bin-manifest and stage slim test-base context
+        run: |
+          set -euo pipefail
+          cd "$CANON_WS"
+          python3 scripts/ci/compute-delta.py \
+            --mode manifest \
+            --repo-root "$CANON_WS" \
+            --config "$BUILD_CONFIG" \
+            --hash \
+            --out /opt/sdk-cache/base-meta/bin-manifest.json
+
+          # Record sample output mtimes for PR verification
+          python3 - "$BUILD_CONFIG" <<'PY'
+          import glob, json, os, sys
+          cfg = sys.argv[1]
+          st_path = "/opt/sdk-cache/base-meta/base-state.json"
+          with open(st_path, "r", encoding="utf-8") as f:
+              state = json.load(f)
+          samples = []
+          for p in [f"artifacts/bin/redist/{cfg}/dotnet/dotnet"] + glob.glob(f"artifacts/bin/redist/{cfg}/dotnet/sdk/*/dotnet.dll")[:1]:
+              full = os.path.join("/opt/sdk-cache", p)
+              if os.path.isfile(full):
+                  samples.append({"path": p, "mtime_ns": os.stat(full).st_mtime_ns})
+          state["sample_outputs"] = samples
+          state["config"] = cfg
+          with open(st_path, "w", encoding="utf-8") as f:
+              json.dump(state, f, indent=2)
+          PY
+
+          # Stage slim test-base context via zero-copy hardlinks (excluding dotnet-installer and net* intermediate redist dir)
+          rm -rf /opt/sdk-test-ctx
+          mkdir -p /opt/sdk-test-ctx/test-bin
+          python3 - "$BUILD_CONFIG" <<'PY'
+          import json, os, sys
+          cfg = sys.argv[1]
+          with open("/opt/sdk-cache/base-meta/bin-manifest.json", "r", encoding="utf-8") as f:
+              manifest = json.load(f)
+          linked = 0
+          for rel in manifest:
+              if not rel.startswith("artifacts/bin/"):
+                  continue
+              src = os.path.join("/opt/sdk-cache", rel)
+              dst = os.path.join("/opt/sdk-test-ctx/test-bin", rel[len("artifacts/bin/"):])
+              os.makedirs(os.path.dirname(dst), exist_ok=True)
+              if os.path.islink(src):
+                  os.symlink(os.readlink(src), dst)
+              elif os.path.isfile(src):
+                  os.link(src, dst)
+                  linked += 1
+          print(f"Hardlinked {linked} files into /opt/sdk-test-ctx/test-bin")
+          PY
+
+          cp -al /opt/test-nuget /opt/sdk-test-ctx/test-nuget
+          cp -al /opt/sdk-cache/test-exec-files /opt/sdk-test-ctx/test-exec-files
+          cp -al /opt/sdk-cache/base-meta /opt/sdk-test-ctx/base-meta
+          cp -al /opt/test-nuget /opt/sdk-cache/test-nuget
+
+          du -sh /opt/sdk-cache/dotnet /opt/sdk-cache/packages /opt/sdk-cache/artifacts /opt/test-nuget /opt/sdk-test-ctx/test-bin
+
+      - name: Build and push build-base and pre-chowned slim test-base images to GHCR (zstd)
+        uses: docker/setup-buildx-action@v3
+
+      - name: Dockerfiles + Push to GHCR
+        run: |
+          set -euo pipefail
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+          cat > /opt/sdk-cache/Dockerfile <<EOF
+          FROM ubuntu:24.04
+          LABEL org.opencontainers.image.source="https://github.com/${{ github.repository }}"
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+                ca-certificates curl gcc git jq libgcc-s1 libicu74 libkrb5-3 libssl3t64 libstdc++6 python3 unzip zlib1g zlib1g-dev zstd \
+              && rm -rf /var/lib/apt/lists/* \
+              && git config --system --add safe.directory '*' \
+              && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz" | tar -xzf - --strip-components=1 -C /usr/local
+          COPY dotnet /opt/sdk-cache/dotnet
+          COPY packages /opt/sdk-cache/packages
+          COPY --chown=1000:1000 test-nuget /opt/test-nuget
+          COPY --chown=1000:1000 artifacts /opt/sdk-cache/artifacts
+          COPY --chown=1000:1000 test-exec-files /opt/sdk-cache/test-exec-files
+          COPY base-meta /opt/sdk-cache/base-meta
+          RUN mkdir -p /__w/dotnet-sdk/dotnet-sdk/test && chown -R 1000:1000 /__w/dotnet-sdk/dotnet-sdk/test
+          ENV DOTNET_ROOT=/opt/sdk-cache/dotnet \
+              DOTNET_INSTALL_DIR=/opt/sdk-cache/dotnet \
+              NUGET_PACKAGES=/opt/sdk-cache/packages/ \
+              DOTNET_NOLOGO=1 \
+              DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+              DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 \
+              DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0 \
+              PATH="/opt/sdk-cache/dotnet:\${PATH}"
+          EOF
+
+          cat > /opt/sdk-test-ctx/Dockerfile <<EOF
+          FROM ubuntu:24.04
+          LABEL org.opencontainers.image.source="https://github.com/${{ github.repository }}"
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+                ca-certificates curl gcc git jq libgcc-s1 libicu74 libkrb5-3 libssl3t64 libstdc++6 python3 unzip zlib1g zlib1g-dev zstd \
+              && rm -rf /var/lib/apt/lists/* \
+              && git config --system --add safe.directory '*' \
+              && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz" | tar -xzf - --strip-components=1 -C /usr/local
+          COPY --chown=1000:1000 test-nuget /opt/test-nuget
+          COPY --chown=1000:1000 test-exec-files /opt/sdk-test-base/TestExecutionDirectoryFiles
+          COPY --chown=1000:1000 test-bin /opt/sdk-test-base/artifacts/bin
+          COPY --chown=1000:1000 base-meta /opt/sdk-test-base/base-meta
+          RUN mkdir -p /__w/dotnet-sdk/dotnet-sdk/test && chown -R 1000:1000 /__w/dotnet-sdk/dotnet-sdk/test
+          ENV DOTNET_ROOT=/opt/sdk-test-base/artifacts/bin/redist/${BUILD_CONFIG}/dotnet \
+              DOTNET_INSTALL_DIR=/opt/sdk-test-base/artifacts/bin/redist/${BUILD_CONFIG}/dotnet \
+              DOTNET_MULTILEVEL_LOOKUP=0 \
+              DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0 \
+              PATH="/opt/sdk-test-base/artifacts/bin/redist/${BUILD_CONFIG}/dotnet:\${PATH}"
+          EOF
+
+          T0=$(date +%s)
+          docker buildx build \
+            --output "type=registry,name=${BUILD_IMAGE},compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true" \
+            /opt/sdk-cache
+          echo "Pushed ${BUILD_IMAGE} in $(($(date +%s) - T0))s"
+
+          T1=$(date +%s)
+          docker buildx build \
+            --output "type=registry,name=${TEST_IMAGE},compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true" \
+            /opt/sdk-test-ctx
+          echo "Pushed ${TEST_IMAGE} in $(($(date +%s) - T1))s"
+
+      - name: Cleanup bind mount
+        if: always()
+        run: sudo umount "$CANON_WS" 2>/dev/null || true
+
+  # ============================================================================
+  # WINDOWS x64 + FullFramework: ORAS on ghcr.io (:deps, :build, :test-base)
+  # ============================================================================
+  bake-windows:
+    if: ${{ contains(inputs.platforms || 'linux,macos', 'windows') }}
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    env:
+      ORAS_REPO: ghcr.io/${{ github.repository_owner }}/dotnet-sdk-pr-win
+      TAG_SUFFIX: ${{ inputs.tag || 'main' }}
+    steps:
+      - name: Configure git longpaths and verify Defender
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          $mp = Get-MpComputerStatus -ErrorAction SilentlyContinue
+          Write-Host "Defender RealTimeProtectionEnabled=$($mp.RealTimeProtectionEnabled)"
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Normalize tracked source mtimes to base_epoch
+        shell: pwsh
+        run: |
+          python scripts\ci\restore-mtimes.py --mode normalize --repo-root "$env:GITHUB_WORKSPACE" --state "artifacts\.pr-base-state.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Bootstrap .dotnet (with 6.0-12.0 runtimes) and restore redist + AllPrTests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $env:DOTNET_INSTALL_TEST_RUNTIMES = 'true'
+          $env:NUGET_PACKAGES = "$env:GITHUB_WORKSPACE\.packages\"
+          $repoRoot = "$env:GITHUB_WORKSPACE\"
+
+          & eng\common\build.ps1 -restore -c $env:BUILD_CONFIG `
+            "/p:Projects=$env:GITHUB_WORKSPACE\eng\ci\RestoreRedist.proj" `
+            /p:SkipUsingCrossgen=true /p:SkipBuildingInstallers=true /p:SkipBuildingArchives=true `
+            /p:_ShouldPublishDotnetAot=false /p:EnableXlfLocalization=false /p:NuGetAudit=false `
+            /p:EnableSourceControlManagerQueries=false /p:EnableSourceLink=false `
+            "/p:SourceRevisionId=$env:PINNED_SOURCE_REVISION_ID"
+          if ($LASTEXITCODE -ne 0) { throw "RestoreRedist failed ($LASTEXITCODE)" }
+
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" restore eng\ci\AllPrTests.proj `
+            "/p:Configuration=$env:BUILD_CONFIG" "/p:RepoRoot=$repoRoot" /p:NuGetAudit=false /p:EnableXlfLocalization=false `
+            /p:EnableSourceControlManagerQueries=false /p:EnableSourceLink=false `
+            "/p:SourceRevisionId=$env:PINNED_SOURCE_REVISION_ID" /tl:off /v:minimal
+          if ($LASTEXITCODE -ne 0) { throw "AllPrTests restore failed ($LASTEXITCODE)" }
+          Write-Host ("Bootstrap + restore elapsed: {0:N1}s" -f $sw.Elapsed.TotalSeconds)
+
+      - name: Build redist.csproj and ALL active Windows + FullFx test projects (Release, analyzers ON)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $repoRoot = "$env:GITHUB_WORKSPACE\"
+          $env:DOTNET_ROOT = "$env:GITHUB_WORKSPACE\.dotnet"
+          $env:NUGET_PACKAGES = "$env:GITHUB_WORKSPACE\.packages\"
+          $env:PATH = "$env:GITHUB_WORKSPACE\.dotnet;$env:PATH"
+
+          $commonProps = @(
+            "-c", $env:BUILD_CONFIG,
+            "--no-restore", "/graph", "/m", "/nr:false", "/nologo", "/tl:off", "/v:minimal", "/clp:Summary",
+            "/warnaserror", "/warnnotaserror:NU1901;NU1902;NU1903;NU1904",
+            "/p:AdditionalWarningsNotAsErrors=NU1901%3BNU1902%3BNU1903%3BNU1904",
+            "/p:SkipUsingCrossgen=true", "/p:SkipBuildingInstallers=true", "/p:SkipBuildingArchives=true",
+            "/p:EnableDefaultArtifacts=false", "/p:_ShouldPublishDotnetAot=false",
+            "/p:EnableXlfLocalization=false", "/p:NuGetAudit=false",
+            "/p:EnableSourceControlManagerQueries=false", "/p:EnableSourceLink=false",
+            "/p:SourceRevisionId=$env:PINNED_SOURCE_REVISION_ID",
+            "/p:ContinuousIntegrationBuild=false", "/p:TreatWarningsAsErrors=true",
+            "/p:RepoRoot=$repoRoot"
+          )
+
+          Write-Host "=== 1. Building redist.csproj ==="
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" build src\Layout\redist\redist.csproj @commonProps
+          if ($LASTEXITCODE -ne 0) { throw "redist build failed ($LASTEXITCODE)" }
+
+          Write-Host "=== 2. Building ALL Windows + FullFx test projects (AllPrTests.proj) ==="
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" build eng\ci\AllPrTests.proj @commonProps
+          if ($LASTEXITCODE -ne 0) { throw "AllPrTests build failed ($LASTEXITCODE)" }
+
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" build-server shutdown | Out-Null
+          Write-Host ("Full Windows Release build elapsed: {0:N1}s" -f $sw.Elapsed.TotalSeconds)
+
+      - name: Discover DLLs, stage TestExecutionDirectoryFiles, warm frozen NuGet & smoke FullFx
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts\ci\discover-test-dlls.py --repo-root "$env:GITHUB_WORKSPACE" --config $env:BUILD_CONFIG --os windows --out "artifacts\.pr-test-dlls.json" --strict
+          if ($LASTEXITCODE -ne 0) { throw "discover-test-dlls failed" }
+
+          python scripts\ci\stage-test-exec-files.py --repo-root "$env:GITHUB_WORKSPACE" --config $env:BUILD_CONFIG --out "artifacts\test-exec-files"
+          if ($LASTEXITCODE -ne 0) { throw "stage-test-exec-files failed" }
+
+          # Enable VS 2026 preview SDKs and locate desktop MSBuild directly via vswhere
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsInfo = (& $vswhere -all -prerelease -latest -products * -requires Microsoft.Component.MSBuild -format json | ConvertFrom-Json)[0]
+          $desktopMsbuild = Join-Path $vsInfo.installationPath "MSBuild\Current\Bin\MSBuild.exe"
+          $vsMajor = $vsInfo.installationVersion.Split('.')[0]
+          $vsInstDir = Join-Path $env:USERPROFILE "AppData\Local\Microsoft\VisualStudio\$vsMajor.0_$($vsInfo.instanceId)"
+          New-Item -ItemType Directory -Force -Path $vsInstDir | Out-Null
+          Set-Content -Path (Join-Path $vsInstDir "sdk.txt") -Value "UsePreviews=True" -Encoding ASCII
+
+          $testNuget = "$env:GITHUB_WORKSPACE\artifacts\.nuget\packages"
+          New-Item -ItemType Directory -Force -Path $testNuget | Out-Null
+
+          @'
+          {
+            "matrix": {
+              "include": [{
+                "id": "warm-win",
+                "runs": [
+                  {
+                    "project": "test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj",
+                    "assemblyName": "Microsoft.NET.Build.Tests",
+                    "label": "warm-fullfx",
+                    "filter": "FullyQualifiedName~TaskHostFactoryTests.|FullyQualifiedName~GivenThatWeWantToBuildALibrary.It_builds_the_library"
+                  }
+                ]
+              }]
+            }
+          }
+          '@ | Set-Content "$env:RUNNER_TEMP\warm-win.json" -Encoding UTF8
+
+          python scripts\ci\run-shard.py `
+            --plan-json "$env:RUNNER_TEMP\warm-win.json" `
+            --test-dlls-json "artifacts\.pr-test-dlls.json" `
+            --base-root "$env:GITHUB_WORKSPACE" `
+            --dotnet-root "$env:GITHUB_WORKSPACE\artifacts\bin\redist\$env:BUILD_CONFIG\dotnet" `
+            --test-exec-template "artifacts\test-exec-files" `
+            --test-exec-dir "$env:RUNNER_TEMP\warm-exec" `
+            --test-nuget-dir $testNuget `
+            --results-dir "$env:RUNNER_TEMP\warm-trx" `
+            --summary-out "$env:RUNNER_TEMP\warm-summary.json" `
+            --shard-id warm-win `
+            --desktop-msbuild $desktopMsbuild
+          if ($LASTEXITCODE -ne 0) { throw "Windows FullFx warmup failed" }
+
+          & "$env:GITHUB_WORKSPACE\artifacts\bin\redist\$env:BUILD_CONFIG\dotnet\dotnet.exe" build-server shutdown | Out-Null
+          Remove-Item -Recurse -Force "$env:RUNNER_TEMP\warm-exec", "$env:RUNNER_TEMP\warm-trx" -ErrorAction SilentlyContinue
+
+      - name: Prune bloat, verify no-op incremental build, pack .tar.zst, and push to GHCR via ORAS
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import glob, json, os, shutil
+
+          cfg = os.environ["BUILD_CONFIG"]
+          for p in ("artifacts/log", "artifacts/TestResults"):
+              shutil.rmtree(p, ignore_errors=True)
+
+          # Prune WiX & non-Windows runtime packs
+          if os.path.isdir(".packages"):
+              for name in os.listdir(".packages"):
+                  nl = name.lower()
+                  full = os.path.join(".packages", name)
+                  if not os.path.isdir(full):
+                      continue
+                  if nl.startswith("microsoft.wixtoolset.") or any(tok in nl for tok in (".linux-", ".osx-", ".android-", ".ios-", ".browser-", ".maccatalyst-", ".tvos-")):
+                      shutil.rmtree(full, ignore_errors=True)
+
+              keep_prefixes = (
+                  "microsoft.netcore.app.", "microsoft.aspnetcore.app.", "microsoft.windowsdesktop.app.",
+                  "microsoft.dotnet.common.", "microsoft.dotnet.web.", "microsoft.fsharp.compiler",
+                  "dotnet-", "microsoft.net.sdk.", "microsoft.build.tasks.git", "aspnetcoretools",
+              )
+              keep_subs = ("template", "tool", "ilcompiler", "illink", "manifest")
+              for name in os.listdir(".packages"):
+                  nl = name.lower()
+                  if nl.startswith(keep_prefixes) or any(s in nl for s in keep_subs):
+                      continue
+                  for r, _, fs in os.walk(os.path.join(".packages", name)):
+                      for fn in fs:
+                          if fn.endswith(".nupkg"):
+                              try: os.remove(os.path.join(r, fn))
+                              except OSError: pass
+
+          # Record sample output mtimes
+          with open("artifacts/.pr-base-state.json", "r", encoding="utf-8") as f:
+              state = json.load(f)
+          samples = []
+          for cand in glob.glob(f"artifacts/bin/redist/{cfg}/dotnet/sdk/*/dotnet.dll")[:1]:
+              st = os.stat(cand)
+              samples.append({"path": cand.replace("\\", "/"), "mtime_ns": st.st_mtime_ns})
+          state["sample_outputs"] = samples
+          state["config"] = cfg
+          with open("artifacts/.pr-base-state.json", "w", encoding="utf-8") as f:
+              json.dump(state, f, indent=2)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "prune failed" }
+
+          # Post-prune no-op incremental verification
+          $repoRoot = "$env:GITHUB_WORKSPACE\"
+          $env:NUGET_PACKAGES = "$env:GITHUB_WORKSPACE\.packages\"
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" build src\Layout\redist\redist.csproj `
+            -c $env:BUILD_CONFIG --no-restore /graph /m /nr:false /nologo /tl:off /v:minimal /clp:Summary `
+            /p:SkipUsingCrossgen=true /p:SkipBuildingInstallers=true /p:SkipBuildingArchives=true `
+            /p:EnableDefaultArtifacts=false /p:_ShouldPublishDotnetAot=false /p:EnableXlfLocalization=false `
+            /p:NuGetAudit=false /p:EnableSourceControlManagerQueries=false /p:EnableSourceLink=false `
+            "/p:SourceRevisionId=$env:PINNED_SOURCE_REVISION_ID" "/p:RepoRoot=$repoRoot"
+          if ($LASTEXITCODE -ne 0) { throw "Post-prune no-op check failed" }
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" build-server shutdown | Out-Null
+
+          python scripts\ci\compute-delta.py --mode manifest --repo-root "$env:GITHUB_WORKSPACE" --config $env:BUILD_CONFIG --out "artifacts\.pr-base-manifest.json"
+          if ($LASTEXITCODE -ne 0) { throw "manifest failed" }
+
+          # Install ORAS & login
+          $orasDir = Join-Path $env:RUNNER_TEMP "oras-bin"
+          New-Item -ItemType Directory -Force -Path $orasDir | Out-Null
+          $orasZip = Join-Path $env:RUNNER_TEMP "oras.zip"
+          Invoke-WebRequest -Uri "https://github.com/oras-project/oras/releases/download/v$env:ORAS_VERSION/oras_$($env:ORAS_VERSION)_windows_amd64.zip" -OutFile $orasZip -UseBasicParsing
+          Expand-Archive -Path $orasZip -DestinationPath $orasDir -Force
+          $orasExe = Join-Path $orasDir "oras.exe"
+          $env:GH_TOKEN | & $orasExe login ghcr.io -u $env:GITHUB_ACTOR --password-stdin
+          if ($LASTEXITCODE -ne 0) { throw "oras login failed" }
+
+          $packDir = Join-Path $env:RUNNER_TEMP "win-packs"
+          New-Item -ItemType Directory -Force -Path $packDir | Out-Null
+
+          # Pack blobs in parallel (PAX nanosecond mtimes + zstd --long=29)
+          @'
+          import concurrent.futures, os, subprocess, sys, time
+
+          ws = os.environ["GITHUB_WORKSPACE"]
+          cfg = os.environ["BUILD_CONFIG"]
+          pack_dir = os.path.join(os.environ["RUNNER_TEMP"], "win-packs")
+
+          def pack_one(name, items, excludes=None):
+              t0 = time.perf_counter()
+              out = os.path.join(pack_dir, name)
+              tar_cmd = ["tar", "--format=pax", "-cf", "-", "-C", ws]
+              for ex in (excludes or []):
+                  tar_cmd.extend(["--exclude", ex])
+              tar_cmd.extend(items)
+              p_t = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE)
+              p_z = subprocess.Popen(["zstd", "-T0", "-3", "--long=29", "-f", "-o", out], stdin=p_t.stdout)
+              p_t.stdout.close()
+              rc_z = p_z.wait()
+              rc_t = p_t.wait()
+              if rc_t != 0 or rc_z != 0:
+                  raise RuntimeError(f"pack {name} failed: tar={rc_t}, zstd={rc_z}")
+              mb = os.path.getsize(out) / (1024 * 1024)
+              print(f"[pack] {name}: {mb:.1f} MB in {time.perf_counter()-t0:.1f}s")
+
+          # Non-redist dirs under artifacts/bin
+          other_bins = [
+              f"artifacts/bin/{d}" for d in sorted(os.listdir(os.path.join(ws, "artifacts", "bin")))
+              if d.lower() != "redist"
+          ]
+          # redist/<cfg> entries excluding dotnet-installer and net*
+          redist_keep = [
+              f"artifacts/bin/redist/{cfg}/{d}"
+              for d in sorted(os.listdir(os.path.join(ws, "artifacts", "bin", "redist", cfg)))
+              if d.lower() != "dotnet-installer" and not d.lower().startswith("net")
+          ]
+
+          specs = [
+              ("win-dotnet.tar.zst", [".dotnet"], None),
+              ("win-packages.tar.zst", [".packages"], None),
+              ("win-build-redist.tar.zst", [f"artifacts/bin/redist/{cfg}"], None),
+              ("win-build-rest.tar.zst", other_bins + ["artifacts/obj", "artifacts/toolset", "artifacts/test-exec-files", "artifacts/.nuget/packages", "artifacts/.pr-base-state.json", "artifacts/.pr-base-manifest.json", "artifacts/.pr-test-dlls.json", f"artifacts/tmp/{cfg}/testing"], None),
+              ("win-test-sdk.tar.zst", redist_keep + ["artifacts/test-exec-files", "artifacts/.pr-base-state.json", "artifacts/.pr-test-dlls.json"], None),
+              ("win-test-bins.tar.zst", other_bins, None),
+              ("win-test-nuget.tar.zst", ["artifacts/.nuget/packages"], None),
+          ]
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+              futs = [ex.submit(pack_one, *s) for s in specs]
+              for f in futs:
+                  f.result()
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "pack failed" }
+
+          Push-Location $packDir
+          try {
+            $pushes = @(
+              @{ Tag = "deps-$env:TAG_SUFFIX"; Files = @("win-dotnet.tar.zst:application/vnd.dotnet.sdk.layer.tar+zstd", "win-packages.tar.zst:application/vnd.dotnet.sdk.layer.tar+zstd") },
+              @{ Tag = "build-$env:TAG_SUFFIX"; Files = @("win-build-redist.tar.zst:application/vnd.dotnet.sdk.layer.tar+zstd", "win-build-rest.tar.zst:application/vnd.dotnet.sdk.layer.tar+zstd") },
+              @{ Tag = "test-base-$env:TAG_SUFFIX"; Files = @("win-test-sdk.tar.zst:application/vnd.dotnet.sdk.layer.tar+zstd", "win-test-bins.tar.zst:application/vnd.dotnet.sdk.layer.tar+zstd", "win-test-nuget.tar.zst:application/vnd.dotnet.sdk.layer.tar+zstd") }
+            )
+            foreach ($p in $pushes) {
+              $sw = [Diagnostics.Stopwatch]::StartNew()
+              & $orasExe push "$env:ORAS_REPO`:$($p.Tag)" --artifact-type "application/vnd.dotnet.sdk.pr-base" @($p.Files)
+              if ($LASTEXITCODE -ne 0) { throw "oras push $($p.Tag) failed" }
+              Write-Host ("Pushed {0}:{1} in {2:N1}s" -f $env:ORAS_REPO, $p.Tag, $sw.Elapsed.TotalSeconds)
+            }
+          } finally { Pop-Location }
+
+  # ============================================================================
+  # macOS: ORAS on ghcr.io (RO APFS deps.dmg.zst + native APFS PAX build.tar.zst)
+  # ============================================================================
+  bake-macos:
+    if: ${{ contains(inputs.platforms || 'linux,windows,macos', 'macos') }}
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
+    timeout-minutes: 30
+    env:
+      ORAS_REPO: ghcr.io/${{ github.repository_owner }}/dotnet-sdk-pr-macos
+      ORAS_TAG: base-${{ inputs.tag || 'main' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install ORAS and verify tools
+        run: |
+          set -euo pipefail
+          ARCH=$(uname -m)
+          ORAS_ARCH=$([ "$ARCH" = "arm64" ] && echo "arm64" || echo "amd64")
+          mkdir -p "$RUNNER_TEMP/oras-bin"
+          curl -fsSL "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_darwin_${ORAS_ARCH}.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/oras-bin" oras
+          echo "$RUNNER_TEMP/oras-bin" >> "$GITHUB_PATH"
+          echo "macOS $(sw_vers -productVersion) ($ARCH), CPUs=$(sysctl -n hw.ncpu)"
+
+      - name: Normalize tracked source mtimes to base_epoch
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/restore-mtimes.py \
+            --mode normalize \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --state "$GITHUB_WORKSPACE/artifacts/.pr-base-state.json"
+
+      - name: Bootstrap .dotnet (with test runtimes) and restore redist + AllPrTests
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          mkdir -p "$GITHUB_WORKSPACE/.v2-deps/dotnet" "$GITHUB_WORKSPACE/.v2-deps/packages"
+          rm -rf "$GITHUB_WORKSPACE/.dotnet" "$GITHUB_WORKSPACE/.packages"
+          ln -s "$GITHUB_WORKSPACE/.v2-deps/dotnet" "$GITHUB_WORKSPACE/.dotnet"
+          ln -s "$GITHUB_WORKSPACE/.v2-deps/packages" "$GITHUB_WORKSPACE/.packages"
+
+          export DOTNET_INSTALL_DIR="$GITHUB_WORKSPACE/.v2-deps/dotnet"
+          export NUGET_PACKAGES="$GITHUB_WORKSPACE/.v2-deps/packages/"
+          export DOTNET_INSTALL_TEST_RUNTIMES=true
+
+          bash eng/common/build.sh --restore -c "$BUILD_CONFIG" \
+            /p:Projects="$GITHUB_WORKSPACE/eng/ci/RestoreRedist.proj" \
+            /p:SkipUsingCrossgen=true /p:SkipBuildingInstallers=true /p:SkipBuildingArchives=true \
+            /p:_ShouldPublishDotnetAot=false /p:EnableXlfLocalization=false /p:NuGetAudit=false \
+            /p:EnableSourceControlManagerQueries=false /p:EnableSourceLink=false \
+            /p:SourceRevisionId="$PINNED_SOURCE_REVISION_ID"
+
+          "$GITHUB_WORKSPACE/.dotnet/dotnet" restore eng/ci/AllPrTests.proj \
+            /p:Configuration="$BUILD_CONFIG" /p:RepoRoot="$GITHUB_WORKSPACE/" \
+            /p:NuGetAudit=false /p:EnableXlfLocalization=false \
+            /p:EnableSourceControlManagerQueries=false /p:EnableSourceLink=false \
+            /p:SourceRevisionId="$PINNED_SOURCE_REVISION_ID" /tl:off /v:minimal
+
+          echo "macOS bootstrap + restore elapsed: $(($(date +%s) - T0))s"
+
+      - name: Build redist.csproj and ALL macOS test projects (Release, analyzers off on Intel runner)
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          export DOTNET_ROOT="$GITHUB_WORKSPACE/.v2-deps/dotnet"
+          export NUGET_PACKAGES="$GITHUB_WORKSPACE/.v2-deps/packages/"
+          export PATH="$GITHUB_WORKSPACE/.v2-deps/dotnet:$PATH"
+
+          COMMON_PROPS=(
+            -c "$BUILD_CONFIG"
+            --no-restore /graph /m /nr:false /nologo /tl:off /v:minimal /clp:Summary
+            /p:SkipUsingCrossgen=true /p:SkipBuildingInstallers=true /p:SkipBuildingArchives=true
+            /p:EnableDefaultArtifacts=false /p:_ShouldPublishDotnetAot=false
+            /p:EnableXlfLocalization=false /p:NuGetAudit=false
+            /p:RunAnalyzers=false /p:EnforceCodeStyleInBuild=false
+            /p:EnableSourceControlManagerQueries=false /p:EnableSourceLink=false
+            /p:SourceRevisionId="$PINNED_SOURCE_REVISION_ID"
+            /p:ContinuousIntegrationBuild=false /p:RepoRoot="$GITHUB_WORKSPACE/"
+          )
+
+          "$GITHUB_WORKSPACE/.dotnet/dotnet" build src/Layout/redist/redist.csproj "${COMMON_PROPS[@]}"
+          "$GITHUB_WORKSPACE/.dotnet/dotnet" build eng/ci/AllPrTests.proj "${COMMON_PROPS[@]}"
+          "$GITHUB_WORKSPACE/.dotnet/dotnet" build-server shutdown || true
+          echo "macOS full Release build elapsed: $(($(date +%s) - T0))s"
+
+      - name: Discover DLLs, stage TestExecutionDirectoryFiles, prune, pack RO APFS DMG + PAX tar, push via ORAS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/discover-test-dlls.py --repo-root "$GITHUB_WORKSPACE" --config "$BUILD_CONFIG" --os macos --out "$GITHUB_WORKSPACE/artifacts/.pr-test-dlls.json" --strict
+          python3 scripts/ci/stage-test-exec-files.py --repo-root "$GITHUB_WORKSPACE" --config "$BUILD_CONFIG" --out "$GITHUB_WORKSPACE/artifacts/test-exec-files"
+
+          # Prune bloat in .v2-deps/packages (keeping 3 win-* hostfxr.dll and redist-referenced nupkgs)
+          python3 - "$BUILD_CONFIG" <<'PY'
+          import glob, json, os, re, shutil, sys
+          cfg = sys.argv[1]
+          pkg_root = os.path.join(os.environ["GITHUB_WORKSPACE"], ".v2-deps", "packages")
+          keep_nupkgs = set()
+          for inp in glob.glob(f"artifacts/obj/redist/{cfg}/*/incremental-layout/*.inputs"):
+              with open(inp, "r", encoding="utf-8", errors="ignore") as f:
+                  for line in f:
+                      for m in re.finditer(r"([^\s|]+\.nupkg)", line):
+                          keep_nupkgs.add(os.path.basename(m.group(1)).lower())
+
+          for dp, _, fs in os.walk(pkg_root):
+              if "/contentfiles/" in dp.lower():
+                  continue
+              for fn in fs:
+                  if fn.endswith((".nupkg", ".snupkg")) and fn.lower() not in keep_nupkgs:
+                      try: os.remove(os.path.join(dp, fn))
+                      except OSError: pass
+
+          for name in os.listdir(pkg_root):
+              nl = name.lower()
+              full = os.path.join(pkg_root, name)
+              if not os.path.isdir(full):
+                  continue
+              if nl.startswith("microsoft.wixtoolset.") or any(tok in nl for tok in (".linux-", ".android-", ".ios-", ".maccatalyst-", ".tvos-")):
+                  shutil.rmtree(full, ignore_errors=True)
+              elif ".win-" in nl and (nl.startswith("microsoft.netcore.app.runtime.") or nl.startswith("microsoft.windowsdesktop.")):
+                  for dp, _, fs in os.walk(full):
+                      for f in fs:
+                          if f.lower() != "hostfxr.dll":
+                              try: os.remove(os.path.join(dp, f))
+                              except OSError: pass
+
+          # Remove duplicate stage-0 downlevel runtimes (redist/Release/dotnet keeps all 6.0-12.0!)
+          s0 = os.path.join(os.environ["GITHUB_WORKSPACE"], ".v2-deps", "dotnet", "shared")
+          if os.path.isdir(s0):
+              for fx in os.listdir(s0):
+                  fxd = os.path.join(s0, fx)
+                  if os.path.isdir(fxd):
+                      for ver in os.listdir(fxd):
+                          if not ver.startswith("12."):
+                              shutil.rmtree(os.path.join(fxd, ver), ignore_errors=True)
+
+          for p in ("artifacts/log", "artifacts/TestResults"):
+              shutil.rmtree(p, ignore_errors=True)
+
+          with open("artifacts/.pr-base-state.json", "r", encoding="utf-8") as f:
+              state = json.load(f)
+          samples = []
+          for cand in glob.glob(f"artifacts/bin/redist/{cfg}/dotnet/sdk/*/dotnet.dll")[:1]:
+              samples.append({"path": cand, "mtime_ns": os.stat(cand).st_mtime_ns})
+          state["sample_outputs"] = samples
+          state["config"] = cfg
+          with open("artifacts/.pr-base-state.json", "w", encoding="utf-8") as f:
+              json.dump(state, f, indent=2)
+          PY
+
+          python3 scripts/ci/compute-delta.py --mode manifest --repo-root "$GITHUB_WORKSPACE" --config "$BUILD_CONFIG" --out "$GITHUB_WORKSPACE/artifacts/.pr-base-manifest.json"
+
+          PACK_DIR="$RUNNER_TEMP/macos-packs"
+          mkdir -p "$PACK_DIR"
+
+          # Pack RO APFS deps DMG + native APFS PAX build tar in parallel
+          (
+            hdiutil create -fs APFS -format UDRO -volname pr-deps -srcfolder "$GITHUB_WORKSPACE/.v2-deps" "$PACK_DIR/macos-deps.dmg"
+            zstd -T0 -3 -f -o "$PACK_DIR/macos-deps.dmg.zst" "$PACK_DIR/macos-deps.dmg"
+            rm -f "$PACK_DIR/macos-deps.dmg"
+          ) &
+          PID1=$!
+
+          (
+            COPYFILE_DISABLE=1 tar --format=pax --no-xattrs --no-mac-metadata -cf - -C "$GITHUB_WORKSPACE" artifacts \
+              | zstd -T0 -3 --long=30 -f -o "$PACK_DIR/macos-build.tar.zst"
+          ) &
+          PID2=$!
+
+          wait "$PID1" "$PID2"
+          ls -lh "$PACK_DIR"
+
+          echo "$GH_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          cd "$PACK_DIR"
+          oras push "${ORAS_REPO}:${ORAS_TAG}" \
+            --artifact-type "application/vnd.dotnet.sdk.pr-base" \
+            macos-deps.dmg.zst:application/vnd.dotnet.sdk.dmg+zstd \
+            macos-build.tar.zst:application/vnd.dotnet.sdk.layer.tar+zstd

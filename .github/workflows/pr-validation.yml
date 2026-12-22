@@ -1,0 +1,944 @@
+name: "PR Validation (Zero-Helix GHA)"
+
+on:
+  pull_request:
+    branches:
+      - main
+      - release/*
+  push:
+    branches:
+      - 'exp/gha-pr-replay-*'
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Base commit/ref to diff against (default: HEAD~1)"
+        required: false
+        default: "HEAD~1"
+      tag:
+        description: "Base snapshot tag suffix (default: main)"
+        required: false
+        default: "main"
+      platforms:
+        description: "Comma-separated platforms to run: linux,windows,macos"
+        required: false
+        default: "linux,windows,macos"
+      max_linux_shards:
+        description: "Max Linux fan-out shards (default: 16)"
+        required: false
+        default: "16"
+      max_win_shards:
+        description: "Max Windows fan-out shards (default: 6)"
+        required: false
+        default: "6"
+      macos_runner:
+        description: "macOS runner label (macos-15-intel on Free tier; macos-26 on org/Enterprise)"
+        required: false
+        default: "macos-15-intel"
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  DOTNET_CLI_TELEMETRY_SESSIONID: gha-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
+  DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: "0"
+  DOTNET_SYSTEM_NET_SECURITY_NOREVOCATIONCHECKBYDEFAULT: "true"
+  BUILD_CONFIG: Release
+  PINNED_SOURCE_REVISION_ID: "0000000000000000000000000000000000000000"
+  ORAS_VERSION: "1.2.2"
+  SNAP_TAG: ${{ inputs.tag || 'main' }}
+
+jobs:
+  # ============================================================================
+  # STAGE 0: Graph-backed zero-gap test selection + duration-weighted sharding
+  # ============================================================================
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      base_ref: ${{ steps.select.outputs.base_ref }}
+      skip_all: ${{ steps.select.outputs.skip_all }}
+      requires_redist: ${{ steps.select.outputs.requires_redist }}
+      fallback_all: ${{ steps.select.outputs.fallback_all }}
+      affected_count: ${{ steps.select.outputs.affected_count }}
+      run_linux: ${{ steps.select.outputs.run_linux }}
+      linux_fanout: ${{ steps.select.outputs.linux_fanout }}
+      linux_matrix: ${{ steps.select.outputs.linux_matrix }}
+      run_windows: ${{ steps.select.outputs.run_windows }}
+      win_fanout: ${{ steps.select.outputs.win_fanout }}
+      win_matrix: ${{ steps.select.outputs.win_matrix }}
+      run_fullfx: ${{ steps.select.outputs.run_fullfx }}
+      run_macos: ${{ steps.select.outputs.run_macos }}
+      skip_archive_tests: ${{ steps.select.outputs.skip_archive_tests }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+
+      - name: Select affected tests (--verify-completeness) and plan balanced OS matrices
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          INPUT_BASE_REF: ${{ inputs.base_ref }}
+          PLATFORMS: ${{ inputs.platforms || 'linux,windows,macos' }}
+          MAX_LINUX_SHARDS: ${{ inputs.max_linux_shards || '16' }}
+          MAX_WIN_SHARDS: ${{ inputs.max_win_shards || '6' }}
+        run: |
+          set -euo pipefail
+          BASE_REF="HEAD~1"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            BASE_REF="$PR_BASE_SHA"
+          elif [ -n "$INPUT_BASE_REF" ]; then
+            BASE_REF="$INPUT_BASE_REF"
+          fi
+          echo "base_ref=${BASE_REF}" >> "$GITHUB_OUTPUT"
+
+          mkdir -p /tmp/pr-plans
+          # Run outside repo root so root global.json doesn't block preinstalled dotnet 10/11
+          (
+            cd /tmp
+            dotnet run "$GITHUB_WORKSPACE/scripts/SelectAffectedTests.cs" -- \
+              --repo-root "$GITHUB_WORKSPACE" \
+              --verify-completeness \
+              --base-ref "$BASE_REF" \
+              --output-json /tmp/pr-plans/selection.json
+
+            dotnet run "$GITHUB_WORKSPACE/scripts/PlanTestShards.cs" -- \
+              --repo-root "$GITHUB_WORKSPACE" \
+              --selection-json /tmp/pr-plans/selection.json \
+              --os linux --arch x64 \
+              --target-shard-seconds 85 \
+              --max-shards "$MAX_LINUX_SHARDS" \
+              --in-place-threshold-seconds 110 \
+              --output-json /tmp/pr-plans/plan-linux.json
+
+            dotnet run "$GITHUB_WORKSPACE/scripts/PlanTestShards.cs" -- \
+              --repo-root "$GITHUB_WORKSPACE" \
+              --selection-json /tmp/pr-plans/selection.json \
+              --os windows --arch x64 \
+              --target-shard-seconds 100 \
+              --max-shards "$MAX_WIN_SHARDS" \
+              --in-place-threshold-seconds 120 \
+              --output-json /tmp/pr-plans/plan-windows.json
+
+            dotnet run "$GITHUB_WORKSPACE/scripts/PlanTestShards.cs" -- \
+              --repo-root "$GITHUB_WORKSPACE" \
+              --selection-json /tmp/pr-plans/selection.json \
+              --os macos --arch x64 \
+              --target-shard-seconds 150 \
+              --max-shards 4 \
+              --in-place-threshold-seconds 300 \
+              --output-json /tmp/pr-plans/plan-macos.json
+          )
+
+          python3 - "$PLATFORMS" "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+
+          platforms = {p.strip().lower() for p in sys.argv[1].split(",") if p.strip()}
+          gh_out = sys.argv[2]
+
+          sel = json.load(open("/tmp/pr-plans/selection.json", encoding="utf-8"))
+          plin = json.load(open("/tmp/pr-plans/plan-linux.json", encoding="utf-8"))
+          pwin = json.load(open("/tmp/pr-plans/plan-windows.json", encoding="utf-8"))
+          pmac = json.load(open("/tmp/pr-plans/plan-macos.json", encoding="utf-8"))
+
+          affected = sel.get("affectedTestProjects", [])
+          skip_all = len(affected) == 0
+          req_redist = bool(sel.get("requiresRedistBuild", False))
+          changed = sel.get("changedFiles", [])
+          skip_archives = not any(f.replace("\\", "/").startswith("src/Layout/") for f in changed)
+
+          def slim_matrix(plan):
+              inc = [{"id": s["id"], "name": s["name"]} for s in plan.get("matrix", {}).get("include", [])]
+              if not inc:
+                  inc = [{"id": "noop", "name": "noop"}]
+              return json.dumps({"include": inc}, separators=(",", ":"))
+
+          run_linux = (not skip_all) and ("linux" in platforms) and len(plin.get("eligibleProjects", [])) > 0
+          run_windows = (not skip_all) and ("windows" in platforms) and len(pwin.get("eligibleProjects", [])) > 0
+          run_macos = (not skip_all) and ("macos" in platforms) and len(pmac.get("eligibleProjects", [])) > 0
+          # Run FullFramework validation whenever redist is built or a net472 test project is selected
+          netfx_projs = {
+              "test/Microsoft.DotNet.MSBuildSdkResolver.Tests/Microsoft.DotNet.MSBuildSdkResolver.Tests.csproj",
+              "test/Microsoft.Win32.Msi.Tests/Microsoft.Win32.Msi.Tests.csproj",
+              "test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj",
+              "test/dotnet.Tests/dotnet.Tests.csproj",
+              "test/Microsoft.DotNet.Cli.Utils.Tests/Microsoft.DotNet.Cli.Utils.Tests.csproj",
+          }
+          run_fullfx = run_windows and (req_redist or bool(set(pwin.get("eligibleProjects", [])) & netfx_projs))
+
+          with open(gh_out, "a", encoding="utf-8") as f:
+              f.write(f"skip_all={'true' if skip_all else 'false'}\n")
+              f.write(f"requires_redist={'true' if req_redist else 'false'}\n")
+              f.write(f"fallback_all={'true' if sel.get('fallbackAll') else 'false'}\n")
+              f.write(f"affected_count={len(affected)}\n")
+              f.write(f"run_linux={'true' if run_linux else 'false'}\n")
+              f.write(f"linux_fanout={'true' if (run_linux and plin.get('fanout')) else 'false'}\n")
+              f.write(f"linux_matrix={slim_matrix(plin)}\n")
+              f.write(f"run_windows={'true' if run_windows else 'false'}\n")
+              f.write(f"win_fanout={'true' if (run_windows and pwin.get('fanout')) else 'false'}\n")
+              f.write(f"win_matrix={slim_matrix(pwin)}\n")
+              f.write(f"run_fullfx={'true' if run_fullfx else 'false'}\n")
+              f.write(f"run_macos={'true' if run_macos else 'false'}\n")
+              f.write(f"skip_archive_tests={'true' if skip_archives else 'false'}\n")
+
+          print(f"Plan: affected={len(affected)}, redist={req_redist}, fallbackAll={sel.get('fallbackAll')}")
+          print(f"  Linux:   run={run_linux}, fanout={plin.get('fanout')}, shards={plin.get('shardCount')}, estMax={plin.get('estimatedMaxShardSeconds')}s")
+          print(f"  Windows: run={run_windows}, fanout={pwin.get('fanout')}, shards={pwin.get('shardCount')}, fullFx={run_fullfx}, estMax={pwin.get('estimatedMaxShardSeconds')}s")
+          print(f"  macOS:   run={run_macos}, projects={len(pmac.get('eligibleProjects', []))}, estTotal={pmac.get('estimatedTotalSeconds')}s")
+          PY
+
+      - name: Upload PR plan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-plans
+          path: /tmp/pr-plans/
+          compression-level: 0
+          retention-days: 1
+
+  # ============================================================================
+  # LINUX x64: Incremental build inside GHCR build-base + in-place OR delta fan-out
+  # ============================================================================
+  linux-build:
+    needs: plan
+    if: needs.plan.outputs.run_linux == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/dotnet-sdk-pr-build:linux-x64-${{ inputs.tag || 'main' }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --init
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+
+      - name: Download PR plan
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-plans
+          path: /tmp/pr-plans
+
+      - name: Link pre-baked cache and restore mtimes
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf .dotnet .packages artifacts
+          ln -s /opt/sdk-cache/dotnet .dotnet
+          ln -s /opt/sdk-cache/packages .packages
+          ln -s /opt/sdk-cache/artifacts artifacts
+          python3 scripts/ci/restore-mtimes.py \
+            --mode restore \
+            --repo-root "$PWD" \
+            --state /opt/sdk-cache/base-meta/base-state.json
+
+      - name: Incremental MSBuild (/graph --no-restore, analyzers ON)
+        shell: bash
+        run: |
+          set -euo pipefail
+          T0=$(date +%s)
+          python3 - "$PWD" "${{ needs.plan.outputs.requires_redist }}" <<'PY'
+          import json, os, sys
+          ws, req_redist = sys.argv[1], sys.argv[2] == "true"
+          plan = json.load(open("/tmp/pr-plans/plan-linux.json", encoding="utf-8"))
+          projs = []
+          if req_redist:
+              projs.append("src/Layout/redist/redist.csproj")
+          projs.extend(plan.get("eligibleProjects", []))
+          os.makedirs(os.path.join(ws, "artifacts", "tmp"), exist_ok=True)
+          with open(os.path.join(ws, "artifacts", "tmp", "pr-build.proj"), "w", encoding="utf-8") as f:
+              f.write('<Project Sdk="Microsoft.Build.Traversal">\n  <ItemGroup>\n')
+              for p in dict.fromkeys(projs):
+                  f.write(f'    <ProjectReference Include="$(RepoRoot){p}" />\n')
+              f.write('  </ItemGroup>\n</Project>\n')
+          print(f"Generated pr-build.proj with {len(dict.fromkeys(projs))} project(s) (redist={req_redist})")
+          PY
+
+          /opt/sdk-cache/dotnet/dotnet build artifacts/tmp/pr-build.proj \
+            -c "$BUILD_CONFIG" \
+            --no-restore /graph /m /nr:false /nologo /tl:off /v:minimal /clp:Summary \
+            /warnaserror "/warnnotaserror:NU1901;NU1902;NU1903;NU1904" \
+            "/p:AdditionalWarningsNotAsErrors=NU1901%3BNU1902%3BNU1903%3BNU1904" \
+            /p:SkipUsingCrossgen=true /p:SkipBuildingInstallers=true /p:SkipBuildingArchives=true \
+            /p:EnableDefaultArtifacts=false /p:_ShouldPublishDotnetAot=false \
+            /p:EnableXlfLocalization=false /p:NuGetAudit=false /p:BuildTestPackages=false \
+            /p:EnableSourceControlManagerQueries=false /p:EnableSourceLink=false \
+            /p:SourceRevisionId="$PINNED_SOURCE_REVISION_ID" \
+            /p:ContinuousIntegrationBuild=false /p:TreatWarningsAsErrors=true \
+            /p:RepoRoot="$PWD/"
+
+          /opt/sdk-cache/dotnet/dotnet build-server shutdown || true
+          echo "Incremental Linux MSBuild elapsed: $(($(date +%s) - T0))s"
+
+      - name: Verify MTP --list-tests bijection (zero missing tests gate)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/verify-bijection.py \
+            --plan-json /tmp/pr-plans/plan-linux.json \
+            --test-dlls-json /opt/sdk-cache/base-meta/test-dlls.json \
+            --base-root /opt/sdk-cache \
+            --dotnet-exe "/opt/sdk-cache/artifacts/bin/redist/${BUILD_CONFIG}/dotnet/dotnet"
+
+      - name: Pack and upload tiny pr-delta-linux.tar.zst (fan-out mode)
+        if: needs.plan.outputs.linux_fanout == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/compute-delta.py \
+            --mode pack \
+            --repo-root /opt/sdk-cache \
+            --config "$BUILD_CONFIG" \
+            --manifest /opt/sdk-cache/base-meta/bin-manifest.json \
+            --extra-file "/tmp/pr-plans/plan-linux.json=plan-linux.json" \
+            --extra-file "/opt/sdk-cache/base-meta/test-dlls.json=test-dlls.json" \
+            --extra-file "$PWD/scripts/ci/run-shard.py=run-shard.py" \
+            --out /tmp/pr-delta-linux/pr-delta.tar.zst
+
+      - name: Upload pr-delta-linux artifact
+        if: needs.plan.outputs.linux_fanout == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-delta-linux
+          path: /tmp/pr-delta-linux/pr-delta.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+      - name: Run affected tests IN-PLACE (fast path, 0s fan-out overhead)
+        if: needs.plan.outputs.linux_fanout == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXTRA=()
+          if [ "${{ needs.plan.outputs.skip_archive_tests }}" = "true" ]; then
+            EXTRA+=(--skip-archive-tests)
+          fi
+          python3 scripts/ci/run-shard.py \
+            --plan-json /tmp/pr-plans/plan-linux.json \
+            --test-dlls-json /opt/sdk-cache/base-meta/test-dlls.json \
+            --base-root /opt/sdk-cache \
+            --dotnet-root "/opt/sdk-cache/artifacts/bin/redist/${BUILD_CONFIG}/dotnet" \
+            --test-exec-template /opt/sdk-cache/test-exec-files \
+            --test-exec-dir /tmp/sdk-test-exec \
+            --test-nuget-dir /opt/test-nuget \
+            --results-dir /tmp/shard-trx \
+            --summary-out /tmp/shard-summaries/linux-inplace.json \
+            --in-place \
+            --non-root-user ubuntu \
+            "${EXTRA[@]}"
+
+      - name: Upload Linux in-place summary
+        if: always() && needs.plan.outputs.linux_fanout == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: summary-linux-inplace
+          path: /tmp/shard-summaries/linux-inplace.json
+          retention-days: 1
+          if-no-files-found: ignore
+
+  linux-test:
+    needs: [plan, linux-build]
+    if: needs.plan.outputs.linux_fanout == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.linux_matrix) }}
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/dotnet-sdk-pr-test:linux-x64-${{ inputs.tag || 'main' }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --init
+    steps:
+      - name: Download tiny pr-delta-linux artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-delta-linux
+          path: /tmp/pr-delta
+
+      - name: Overlay delta onto pre-chowned /opt/sdk-test-base and run shard (ZERO checkout, ZERO chown)
+        shell: bash
+        run: |
+          set -euo pipefail
+          T0=$(date +%s%3N)
+          zstd -dc /tmp/pr-delta/pr-delta.tar.zst | tar -xpf - --no-same-owner -C /opt/sdk-test-base
+          chown -R ubuntu:ubuntu /opt/sdk-test-base/.delta-meta
+          echo "Delta overlay elapsed: $(($(date +%s%3N) - T0))ms"
+
+          EXTRA=()
+          if [ "${{ needs.plan.outputs.skip_archive_tests }}" = "true" ]; then
+            EXTRA+=(--skip-archive-tests)
+          fi
+
+          python3 /opt/sdk-test-base/.delta-meta/run-shard.py \
+            --plan-json /opt/sdk-test-base/.delta-meta/plan-linux.json \
+            --test-dlls-json /opt/sdk-test-base/.delta-meta/test-dlls.json \
+            --base-root /opt/sdk-test-base \
+            --dotnet-root "/opt/sdk-test-base/artifacts/bin/redist/${BUILD_CONFIG}/dotnet" \
+            --test-exec-template /opt/sdk-test-base/TestExecutionDirectoryFiles \
+            --test-exec-dir /tmp/sdk-test-exec \
+            --test-nuget-dir /opt/test-nuget \
+            --results-dir /tmp/shard-trx \
+            --summary-out "/tmp/shard-summaries/linux-${{ matrix.id }}.json" \
+            --shard-id "${{ matrix.id }}" \
+            --non-root-user ubuntu \
+            "${EXTRA[@]}"
+
+      - name: Upload shard summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: summary-linux-${{ matrix.id }}
+          path: /tmp/shard-summaries/linux-${{ matrix.id }}.json
+          retention-days: 1
+          if-no-files-found: ignore
+
+  # ============================================================================
+  # WINDOWS x64 + FullFramework (ONE build -> Core + FullFx from same delta!)
+  # ============================================================================
+  windows-build:
+    needs: plan
+    if: needs.plan.outputs.run_windows == 'true'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 15
+    env:
+      ORAS_REPO: ghcr.io/${{ github.repository_owner }}/dotnet-sdk-pr-win
+    steps:
+      - name: Configure git longpaths
+        shell: pwsh
+        run: git config --global core.longpaths true
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+
+      - name: Download PR plan
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-plans
+          path: ${{ runner.temp }}\pr-plans
+
+      - name: Stream-restore Windows :deps + :build from GHCR via ORAS
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $orasDir = Join-Path $env:RUNNER_TEMP "oras-bin"
+          New-Item -ItemType Directory -Force -Path $orasDir | Out-Null
+          $orasZip = Join-Path $env:RUNNER_TEMP "oras.zip"
+          Invoke-WebRequest -Uri "https://github.com/oras-project/oras/releases/download/v$env:ORAS_VERSION/oras_$($env:ORAS_VERSION)_windows_amd64.zip" -OutFile $orasZip -UseBasicParsing
+          Expand-Archive -Path $orasZip -DestinationPath $orasDir -Force
+          $orasExe = Join-Path $orasDir "oras.exe"
+          $env:GH_TOKEN | & $orasExe login ghcr.io -u $env:GITHUB_ACTOR --password-stdin
+          if ($LASTEXITCODE -ne 0) { throw "oras login failed" }
+
+          python scripts\ci\oras-helper.py `
+            --oras $orasExe --repo $env:ORAS_REPO `
+            --tags "deps-$env:SNAP_TAG" "build-$env:SNAP_TAG" `
+            --target-dir "$env:GITHUB_WORKSPACE" --long-window 29
+          if ($LASTEXITCODE -ne 0) { throw "oras stream-restore failed" }
+
+      - name: Restore untouched mtimes and run Incremental MSBuild (/graph --no-restore, analyzers ON)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts\ci\restore-mtimes.py --mode restore --repo-root "$env:GITHUB_WORKSPACE" --state "artifacts\.pr-base-state.json"
+          if ($LASTEXITCODE -ne 0) { throw "mtime restore failed" }
+
+          @'
+          import json, os, sys
+          ws = os.environ["GITHUB_WORKSPACE"]
+          req_redist = sys.argv[1] == "true"
+          plan = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pr-plans", "plan-windows.json"), encoding="utf-8"))
+          projs = []
+          if req_redist:
+              projs.append("src/Layout/redist/redist.csproj")
+              projs.append("src/Resolvers/Microsoft.DotNet.MSBuildSdkResolver/Microsoft.DotNet.MSBuildSdkResolver.csproj")
+          projs.extend(plan.get("eligibleProjects", []))
+          os.makedirs(os.path.join(ws, "artifacts", "tmp"), exist_ok=True)
+          with open(os.path.join(ws, "artifacts", "tmp", "pr-build-win.proj"), "w", encoding="utf-8") as f:
+              f.write('<Project Sdk="Microsoft.Build.Traversal">\n  <ItemGroup>\n')
+              for p in dict.fromkeys(projs):
+                  f.write(f'    <ProjectReference Include="$(RepoRoot){p}" />\n')
+              f.write('  </ItemGroup>\n</Project>\n')
+          print(f"Generated pr-build-win.proj with {len(dict.fromkeys(projs))} project(s) (redist={req_redist})")
+          '@ | python - "${{ needs.plan.outputs.requires_redist }}"
+          if ($LASTEXITCODE -ne 0) { throw "pr-build-win.proj gen failed" }
+
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $repoRoot = "$env:GITHUB_WORKSPACE\"
+          $env:DOTNET_ROOT = "$env:GITHUB_WORKSPACE\.dotnet"
+          $env:NUGET_PACKAGES = "$env:GITHUB_WORKSPACE\.packages\"
+          $env:PATH = "$env:GITHUB_WORKSPACE\.dotnet;$env:PATH"
+
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" build artifacts\tmp\pr-build-win.proj `
+            -c $env:BUILD_CONFIG --no-restore /graph /m /nr:false /nologo /tl:off /v:minimal /clp:Summary `
+            /warnaserror "/warnnotaserror:NU1901;NU1902;NU1903;NU1904" `
+            "/p:AdditionalWarningsNotAsErrors=NU1901%3BNU1902%3BNU1903%3BNU1904" `
+            /p:SkipUsingCrossgen=true /p:SkipBuildingInstallers=true /p:SkipBuildingArchives=true `
+            /p:EnableDefaultArtifacts=false /p:_ShouldPublishDotnetAot=false `
+            /p:EnableXlfLocalization=false /p:NuGetAudit=false /p:BuildTestPackages=false `
+            /p:EnableSourceControlManagerQueries=false /p:EnableSourceLink=false `
+            "/p:SourceRevisionId=$env:PINNED_SOURCE_REVISION_ID" `
+            /p:ContinuousIntegrationBuild=false /p:TreatWarningsAsErrors=true "/p:RepoRoot=$repoRoot"
+          if ($LASTEXITCODE -ne 0) { throw "Windows incremental build failed ($LASTEXITCODE)" }
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" build-server shutdown | Out-Null
+          Write-Host ("Incremental Windows MSBuild elapsed: {0:N1}s" -f $sw.Elapsed.TotalSeconds)
+
+      - name: Pack tiny pr-delta-win.tar.zst (when fan-out OR FullFramework job needed)
+        if: needs.plan.outputs.win_fanout == 'true' || needs.plan.outputs.run_fullfx == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts\ci\compute-delta.py `
+            --mode pack `
+            --repo-root "$env:GITHUB_WORKSPACE" `
+            --config $env:BUILD_CONFIG `
+            --manifest "artifacts\.pr-base-manifest.json" `
+            --extra-file "$env:RUNNER_TEMP\pr-plans\plan-windows.json=plan-windows.json" `
+            --extra-file "artifacts\.pr-test-dlls.json=test-dlls.json" `
+            --extra-file "scripts\ci\run-shard.py=run-shard.py" `
+            --out "$env:RUNNER_TEMP\pr-delta-win\pr-delta.tar.zst"
+          if ($LASTEXITCODE -ne 0) { throw "compute-delta failed" }
+
+      - name: Upload pr-delta-win artifact
+        if: needs.plan.outputs.win_fanout == 'true' || needs.plan.outputs.run_fullfx == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-delta-win
+          path: ${{ runner.temp }}\pr-delta-win\pr-delta.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+      - name: Run Windows .NETCoreApp tests IN-PLACE (fast path)
+        if: needs.plan.outputs.win_fanout == 'false'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $extra = @()
+          if ("${{ needs.plan.outputs.skip_archive_tests }}" -eq "true") { $extra += "--skip-archive-tests" }
+          python scripts\ci\run-shard.py `
+            --plan-json "$env:RUNNER_TEMP\pr-plans\plan-windows.json" `
+            --test-dlls-json "artifacts\.pr-test-dlls.json" `
+            --base-root "$env:GITHUB_WORKSPACE" `
+            --dotnet-root "$env:GITHUB_WORKSPACE\artifacts\bin\redist\$env:BUILD_CONFIG\dotnet" `
+            --test-exec-template "artifacts\test-exec-files" `
+            --test-exec-dir "$env:RUNNER_TEMP\sdk-exec" `
+            --test-nuget-dir "$env:GITHUB_WORKSPACE\artifacts\.nuget\packages" `
+            --results-dir "$env:RUNNER_TEMP\trx" `
+            --summary-out "$env:RUNNER_TEMP\summaries\win-inplace.json" `
+            --in-place @extra
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows in-place summary
+        if: always() && needs.plan.outputs.win_fanout == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: summary-win-inplace
+          path: ${{ runner.temp }}\summaries\win-inplace.json
+          retention-days: 1
+          if-no-files-found: ignore
+
+  windows-test-core:
+    needs: [plan, windows-build]
+    if: needs.plan.outputs.win_fanout == 'true'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.win_matrix) }}
+    env:
+      ORAS_REPO: ghcr.io/${{ github.repository_owner }}/dotnet-sdk-pr-win
+    steps:
+      - name: Download pr-delta-win artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-delta-win
+          path: ${{ runner.temp }}\pr-delta
+
+      - name: Stream-restore :test-base, overlay delta, and run Windows shard (ZERO checkout!)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = "D:\t\sdk-win"
+          New-Item -ItemType Directory -Force -Path $base | Out-Null
+          $orasDir = Join-Path $env:RUNNER_TEMP "oras-bin"
+          New-Item -ItemType Directory -Force -Path $orasDir | Out-Null
+          $orasZip = Join-Path $env:RUNNER_TEMP "oras.zip"
+          Invoke-WebRequest -Uri "https://github.com/oras-project/oras/releases/download/v$env:ORAS_VERSION/oras_$($env:ORAS_VERSION)_windows_amd64.zip" -OutFile $orasZip -UseBasicParsing
+          Expand-Archive -Path $orasZip -DestinationPath $orasDir -Force
+          $orasExe = Join-Path $orasDir "oras.exe"
+          $env:GH_TOKEN | & $orasExe login ghcr.io -u $env:GITHUB_ACTOR --password-stdin
+
+          # Overlay delta first so run-shard.py + metadata are ready, then stream :test-base, then re-overlay delta!
+          # Better: pull :test-base via inline python stream helper, then overlay delta once
+          @'
+          import concurrent.futures, json, os, subprocess, time
+          oras = os.path.join(os.environ["RUNNER_TEMP"], "oras-bin", "oras.exe")
+          repo = os.environ["ORAS_REPO"]
+          tag = f"test-base-{os.environ['SNAP_TAG']}"
+          dst = r"D:\t\sdk-win"
+          t0 = time.perf_counter()
+          man = json.loads(subprocess.check_output([oras, "manifest", "fetch", f"{repo}:{tag}"], text=True))
+          def pull(layer):
+              p_o = subprocess.Popen([oras, "blob", "fetch", f"{repo}@{layer['digest']}", "--output", "-"], stdout=subprocess.PIPE)
+              p_z = subprocess.Popen(["zstd", "-dc", "--long=29"], stdin=p_o.stdout, stdout=subprocess.PIPE)
+              p_o.stdout.close()
+              p_t = subprocess.Popen(["tar", "-xpf", "-", "-C", dst], stdin=p_z.stdout)
+              p_z.stdout.close()
+              assert p_t.wait() == 0 and p_z.wait() == 0 and p_o.wait() == 0
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+              list(ex.map(pull, man["layers"]))
+          print(f"Streamed :test-base in {time.perf_counter()-t0:.1f}s")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "test-base stream failed" }
+
+          & zstd -dc "$env:RUNNER_TEMP\pr-delta\pr-delta.tar.zst" | & tar -xpf - -C $base
+          if ($LASTEXITCODE -ne 0) { throw "delta overlay failed" }
+
+          $extra = @()
+          if ("${{ needs.plan.outputs.skip_archive_tests }}" -eq "true") { $extra += "--skip-archive-tests" }
+          python "$base\.delta-meta\run-shard.py" `
+            --plan-json "$base\.delta-meta\plan-windows.json" `
+            --test-dlls-json "$base\.delta-meta\test-dlls.json" `
+            --base-root $base `
+            --dotnet-root "$base\artifacts\bin\redist\$env:BUILD_CONFIG\dotnet" `
+            --test-exec-template "$base\artifacts\test-exec-files" `
+            --test-exec-dir "D:\t\exec" `
+            --test-nuget-dir "$base\artifacts\.nuget\packages" `
+            --results-dir "$env:RUNNER_TEMP\trx" `
+            --summary-out "$env:RUNNER_TEMP\summaries\win-${{ matrix.id }}.json" `
+            --shard-id "${{ matrix.id }}" @extra
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows shard summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: summary-win-${{ matrix.id }}
+          path: ${{ runner.temp }}\summaries\win-${{ matrix.id }}.json
+          retention-days: 1
+          if-no-files-found: ignore
+
+  windows-test-fullfx:
+    needs: [plan, windows-build]
+    if: needs.plan.outputs.run_fullfx == 'true'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 10
+    env:
+      ORAS_REPO: ghcr.io/${{ github.repository_owner }}/dotnet-sdk-pr-win
+    steps:
+      - name: Download pr-delta-win artifact (same single Windows build!)
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-delta-win
+          path: ${{ runner.temp }}\pr-delta
+
+      - name: Stream :test-base, overlay delta, and run FullFramework (net472 + VS 2026 Desktop MSBuild)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = "D:\t\sdk-win"
+          New-Item -ItemType Directory -Force -Path $base | Out-Null
+          $orasDir = Join-Path $env:RUNNER_TEMP "oras-bin"
+          New-Item -ItemType Directory -Force -Path $orasDir | Out-Null
+          $orasZip = Join-Path $env:RUNNER_TEMP "oras.zip"
+          Invoke-WebRequest -Uri "https://github.com/oras-project/oras/releases/download/v$env:ORAS_VERSION/oras_$($env:ORAS_VERSION)_windows_amd64.zip" -OutFile $orasZip -UseBasicParsing
+          Expand-Archive -Path $orasZip -DestinationPath $orasDir -Force
+          $orasExe = Join-Path $orasDir "oras.exe"
+          $env:GH_TOKEN | & $orasExe login ghcr.io -u $env:GITHUB_ACTOR --password-stdin
+
+          @'
+          import concurrent.futures, json, os, subprocess, time
+          oras = os.path.join(os.environ["RUNNER_TEMP"], "oras-bin", "oras.exe")
+          repo = os.environ["ORAS_REPO"]
+          tag = f"test-base-{os.environ['SNAP_TAG']}"
+          dst = r"D:\t\sdk-win"
+          t0 = time.perf_counter()
+          man = json.loads(subprocess.check_output([oras, "manifest", "fetch", f"{repo}:{tag}"], text=True))
+          def pull(layer):
+              p_o = subprocess.Popen([oras, "blob", "fetch", f"{repo}@{layer['digest']}", "--output", "-"], stdout=subprocess.PIPE)
+              p_z = subprocess.Popen(["zstd", "-dc", "--long=29"], stdin=p_o.stdout, stdout=subprocess.PIPE)
+              p_o.stdout.close()
+              p_t = subprocess.Popen(["tar", "-xpf", "-", "-C", dst], stdin=p_z.stdout)
+              p_z.stdout.close()
+              assert p_t.wait() == 0 and p_z.wait() == 0 and p_o.wait() == 0
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+              list(ex.map(pull, man["layers"]))
+          print(f"Streamed :test-base in {time.perf_counter()-t0:.1f}s")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "test-base stream failed" }
+
+          & zstd -dc "$env:RUNNER_TEMP\pr-delta\pr-delta.tar.zst" | & tar -xpf - -C $base
+          if ($LASTEXITCODE -ne 0) { throw "delta overlay failed" }
+
+          # Locate VS 2026 Desktop MSBuild directly via vswhere (no dotnetup!)
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsInfo = (& $vswhere -all -prerelease -latest -products * -requires Microsoft.Component.MSBuild -format json | ConvertFrom-Json)[0]
+          $desktopMsbuild = Join-Path $vsInfo.installationPath "MSBuild\Current\Bin\MSBuild.exe"
+          $vsMajor = $vsInfo.installationVersion.Split('.')[0]
+          $vsInstDir = Join-Path $env:USERPROFILE "AppData\Local\Microsoft\VisualStudio\$vsMajor.0_$($vsInfo.instanceId)"
+          New-Item -ItemType Directory -Force -Path $vsInstDir | Out-Null
+          Set-Content -Path (Join-Path $vsInstDir "sdk.txt") -Value "UsePreviews=True" -Encoding ASCII
+
+          # Run net472 native tests + desktop MSBuild TaskHostFactory/Build validation
+          @'
+          {
+            "matrix": {
+              "include": [{
+                "id": "fullfx",
+                "runs": [
+                  {
+                    "project": "test/Microsoft.DotNet.MSBuildSdkResolver.Tests/Microsoft.DotNet.MSBuildSdkResolver.Tests.csproj",
+                    "assemblyName": "Microsoft.DotNet.MSBuildSdkResolver.Tests",
+                    "label": "net472-resolver"
+                  },
+                  {
+                    "project": "test/Microsoft.Win32.Msi.Tests/Microsoft.Win32.Msi.Tests.csproj",
+                    "assemblyName": "Microsoft.Win32.Msi.Tests",
+                    "label": "net472-msi"
+                  },
+                  {
+                    "project": "test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj",
+                    "assemblyName": "Microsoft.NET.Build.Tests",
+                    "label": "desktop-msbuild-fullfx",
+                    "filter": "FullyQualifiedName~TaskHostFactoryTests.|FullyQualifiedName~GivenThatWeWantToBuildALibrary.It_builds_the_library|FullyQualifiedName~GivenThatWeWantToBuildALibrary.It_can_use_implicitly_defined_compilation_constants"
+                  }
+                ]
+              }]
+            }
+          }
+          '@ | Set-Content "$env:RUNNER_TEMP\fullfx-plan.json" -Encoding UTF8
+
+          python "$base\.delta-meta\run-shard.py" `
+            --plan-json "$env:RUNNER_TEMP\fullfx-plan.json" `
+            --test-dlls-json "$base\.delta-meta\test-dlls.json" `
+            --base-root $base `
+            --dotnet-root "$base\artifacts\bin\redist\$env:BUILD_CONFIG\dotnet" `
+            --test-exec-template "$base\artifacts\test-exec-files" `
+            --test-exec-dir "D:\t\exec-ff" `
+            --test-nuget-dir "$base\artifacts\.nuget\packages" `
+            --results-dir "$env:RUNNER_TEMP\trx-ff" `
+            --summary-out "$env:RUNNER_TEMP\summaries\win-fullfx.json" `
+            --shard-id fullfx `
+            --run-netfx `
+            --desktop-msbuild $desktopMsbuild
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows FullFramework summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: summary-win-fullfx
+          path: ${{ runner.temp }}\summaries\win-fullfx.json
+          retention-days: 1
+          if-no-files-found: ignore
+
+  # ============================================================================
+  # macOS: RO APFS deps.dmg.zst + PAX build.tar.zst via ORAS + Incremental Build
+  # ============================================================================
+  macos-validate:
+    needs: plan
+    if: needs.plan.outputs.run_macos == 'true'
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
+    timeout-minutes: 15
+    env:
+      ORAS_REPO: ghcr.io/${{ github.repository_owner }}/dotnet-sdk-pr-macos
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 50
+          persist-credentials: false
+
+      - name: Download PR plan
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-plans
+          path: ${{ runner.temp }}/pr-plans
+
+      - name: Stream-restore RO APFS deps DMG + native PAX build tar via ORAS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ARCH=$(uname -m)
+          ORAS_ARCH=$([ "$ARCH" = "arm64" ] && echo "arm64" || echo "amd64")
+          mkdir -p "$RUNNER_TEMP/oras-bin" "$GITHUB_WORKSPACE/.v2-deps"
+          curl -fsSL "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_darwin_${ORAS_ARCH}.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/oras-bin" oras
+          ORAS="$RUNNER_TEMP/oras-bin/oras"
+          echo "$GH_TOKEN" | "$ORAS" login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+          python3 scripts/ci/oras-helper.py \
+            --oras "$ORAS" --repo "$ORAS_REPO" \
+            --tags "base-${SNAP_TAG}" \
+            --target-dir "$GITHUB_WORKSPACE" \
+            --dmg-dir "$RUNNER_TEMP/dmgs" \
+            --long-window 30
+
+          hdiutil attach -readonly -nobrowse -noverify -mountpoint "$GITHUB_WORKSPACE/.v2-deps" "$RUNNER_TEMP/dmgs/macos-deps.dmg"
+          rm -rf "$GITHUB_WORKSPACE/.dotnet" "$GITHUB_WORKSPACE/.packages"
+          ln -s "$GITHUB_WORKSPACE/.v2-deps/dotnet" "$GITHUB_WORKSPACE/.dotnet"
+          ln -s "$GITHUB_WORKSPACE/.v2-deps/packages" "$GITHUB_WORKSPACE/.packages"
+
+      - name: Restore untouched mtimes and run Incremental MSBuild (Linux+Windows enforce analyzers)
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/restore-mtimes.py \
+            --mode restore \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --state "$GITHUB_WORKSPACE/artifacts/.pr-base-state.json"
+
+          python3 - "$GITHUB_WORKSPACE" "${{ needs.plan.outputs.requires_redist }}" "$RUNNER_TEMP/pr-plans/plan-macos.json" <<'PY'
+          import json, os, sys
+          ws, req_redist, ppath = sys.argv[1], sys.argv[2] == "true", sys.argv[3]
+          plan = json.load(open(ppath, encoding="utf-8"))
+          projs = []
+          if req_redist:
+              projs.append("src/Layout/redist/redist.csproj")
+          projs.extend(plan.get("eligibleProjects", []))
+          os.makedirs(os.path.join(ws, "artifacts", "tmp"), exist_ok=True)
+          with open(os.path.join(ws, "artifacts", "tmp", "pr-build-mac.proj"), "w", encoding="utf-8") as f:
+              f.write('<Project Sdk="Microsoft.Build.Traversal">\n  <ItemGroup>\n')
+              for p in dict.fromkeys(projs):
+                  f.write(f'    <ProjectReference Include="$(RepoRoot){p}" />\n')
+              f.write('  </ItemGroup>\n</Project>\n')
+          print(f"Generated pr-build-mac.proj with {len(dict.fromkeys(projs))} project(s) (redist={req_redist})")
+          PY
+
+          T0=$(date +%s)
+          export DOTNET_ROOT="$GITHUB_WORKSPACE/.v2-deps/dotnet"
+          export NUGET_PACKAGES="$GITHUB_WORKSPACE/.v2-deps/packages/"
+          export PATH="$GITHUB_WORKSPACE/.v2-deps/dotnet:$PATH"
+
+          "$GITHUB_WORKSPACE/.dotnet/dotnet" build artifacts/tmp/pr-build-mac.proj \
+            -c "$BUILD_CONFIG" --no-restore /graph /m /nr:false /nologo /tl:off /v:minimal /clp:Summary \
+            /p:SkipUsingCrossgen=true /p:SkipBuildingInstallers=true /p:SkipBuildingArchives=true \
+            /p:EnableDefaultArtifacts=false /p:_ShouldPublishDotnetAot=false \
+            /p:EnableXlfLocalization=false /p:NuGetAudit=false /p:BuildTestPackages=false \
+            /p:RunAnalyzers=false /p:EnforceCodeStyleInBuild=false \
+            /p:EnableSourceControlManagerQueries=false /p:EnableSourceLink=false \
+            /p:SourceRevisionId="$PINNED_SOURCE_REVISION_ID" \
+            /p:ContinuousIntegrationBuild=false /p:RepoRoot="$GITHUB_WORKSPACE/"
+          "$GITHUB_WORKSPACE/.dotnet/dotnet" build-server shutdown || true
+          echo "Incremental macOS MSBuild elapsed: $(($(date +%s) - T0))s"
+
+      - name: Run affected macOS tests + isolated SDK smoke test
+        run: |
+          set -euo pipefail
+          EXTRA=()
+          if [ "${{ needs.plan.outputs.skip_archive_tests }}" = "true" ]; then
+            EXTRA+=(--skip-archive-tests)
+          fi
+
+          mkdir -p "$RUNNER_TEMP/test-nuget-mac"
+          python3 scripts/ci/run-shard.py \
+            --plan-json "$RUNNER_TEMP/pr-plans/plan-macos.json" \
+            --test-dlls-json "$GITHUB_WORKSPACE/artifacts/.pr-test-dlls.json" \
+            --base-root "$GITHUB_WORKSPACE" \
+            --dotnet-root "$GITHUB_WORKSPACE/artifacts/bin/redist/${BUILD_CONFIG}/dotnet" \
+            --test-exec-template "$GITHUB_WORKSPACE/artifacts/test-exec-files" \
+            --test-exec-dir "$RUNNER_TEMP/sdk-exec-mac" \
+            --test-nuget-dir "$RUNNER_TEMP/test-nuget-mac" \
+            --fallback-nuget-source "$GITHUB_WORKSPACE/.v2-deps/packages" \
+            --results-dir "$RUNNER_TEMP/trx-mac" \
+            --summary-out "$RUNNER_TEMP/summaries/macos.json" \
+            --in-place "${EXTRA[@]}"
+
+      - name: Upload macOS summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: summary-macos
+          path: ${{ runner.temp }}/summaries/macos.json
+          retention-days: 1
+          if-no-files-found: ignore
+
+      - name: Cleanup APFS mount
+        if: always()
+        run: hdiutil detach -force "$GITHUB_WORKSPACE/.v2-deps" 2>/dev/null || true
+
+  # ============================================================================
+  # FINAL GATE & SUMMARY
+  # ============================================================================
+  summary:
+    needs: [plan, linux-build, linux-test, windows-build, windows-test-core, windows-test-fullfx, macos-validate]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download all summaries
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: summary-*
+          path: /tmp/all-summaries
+          merge-multiple: true
+
+      - name: Aggregate results and enforce gate
+        env:
+          RES_LINUX_BUILD: ${{ needs.linux-build.result }}
+          RES_LINUX_TEST: ${{ needs.linux-test.result }}
+          RES_WIN_BUILD: ${{ needs.windows-build.result }}
+          RES_WIN_CORE: ${{ needs.windows-test-core.result }}
+          RES_WIN_FULLFX: ${{ needs.windows-test-fullfx.result }}
+          RES_MACOS: ${{ needs.macos-validate.result }}
+          SKIP_ALL: ${{ needs.plan.outputs.skip_all }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, os, sys
+
+          files = sorted(glob.glob("/tmp/all-summaries/*.json"))
+          tot = passed = failed = skipped = 0
+          lines = [
+              "## PR Validation (Zero-Helix GHA) Summary",
+              "",
+              "| Shard / Leg | OS | FullFx | Total | Passed | Failed | Skipped | Wall (s) |",
+              "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |",
+          ]
+          for fp in files:
+              d = json.load(open(fp, encoding="utf-8"))
+              tot += d.get("total", 0)
+              passed += d.get("passed", 0)
+              failed += d.get("failed", 0)
+              skipped += d.get("skipped", 0)
+              lines.append(
+                  f"| {os.path.basename(fp)[:-5]} | {d.get('os')} | {d.get('full_framework')} | "
+                  f"{d.get('total',0)} | {d.get('passed',0)} | {d.get('failed',0)} | {d.get('skipped',0)} | {d.get('wall_s',0):.1f}s |"
+              )
+          lines.append(f"| **TOTAL** | - | - | **{tot}** | **{passed}** | **{failed}** | **{skipped}** | - |")
+          md = "\n".join(lines) + "\n"
+          print(md)
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as sf:
+                  sf.write(md)
+
+          bad = []
+          for k in ("RES_LINUX_BUILD", "RES_LINUX_TEST", "RES_WIN_BUILD", "RES_WIN_CORE", "RES_WIN_FULLFX", "RES_MACOS"):
+              v = os.environ.get(k, "")
+              if v not in ("success", "skipped", ""):
+                  bad.append(f"{k}={v}")
+          if bad or failed > 0:
+              print(f"GATE FAILED: {bad}, failed_tests={failed}", file=sys.stderr)
+              sys.exit(1)
+          PY

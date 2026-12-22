@@ -118,7 +118,7 @@ namespace Microsoft.NET.Sdk.BlazorWebAssembly.Tests
         [DataRow("true", true, "true", "true")]
         public void Build_ResolvesBlazorDiagnosticsFeatureSwitches(string diagnosticsEnabled, bool setInProjectFile, string expectedDiagnosticsEnabled, string expectedFeatureValue)
         {
-            var testInstance = CreateAspNetSdkTestAsset("BlazorWasmMinimal");
+            var testInstance = CreateAspNetSdkTestAsset("BlazorWasmMinimal", identifier: $"{diagnosticsEnabled ?? "default"}_{setInProjectFile}");
 
             if (setInProjectFile && diagnosticsEnabled is not null)
             {

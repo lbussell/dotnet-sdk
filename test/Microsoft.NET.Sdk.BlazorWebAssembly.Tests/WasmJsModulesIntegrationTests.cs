@@ -62,7 +62,7 @@ namespace Microsoft.NET.Sdk.BlazorWebAssembly.Tests
         [DataRow(ToolsetInfo.CurrentTargetFramework, true, false)]
         public void Build_AddsHotReloadInitializer_WhenBrowserToolsAreEnabled(string targetFramework, bool expectSdkHotReloadAgent, bool expectRuntimeHotReloadAgent)
         {
-            ProjectDirectory = CreateAspNetSdkTestAsset("BlazorWasmMinimal")
+            ProjectDirectory = CreateAspNetSdkTestAsset("BlazorWasmMinimal", identifier: targetFramework)
                 .WithTargetFramework(targetFramework);
 
             var build = CreateBuildCommand(ProjectDirectory);

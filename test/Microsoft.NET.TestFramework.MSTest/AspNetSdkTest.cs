@@ -15,7 +15,7 @@ public abstract class AspNetSdkTest : SdkTest
     public readonly string? DefaultTfm;
     public const string WasmBootConfigFileName = "dotnet.js";
 
-#if !GENERATE_MSBUILD_LOGS
+#if GENERATE_MSBUILD_LOGS
     public static bool GenerateMSbuildLogs = true;
 #else
     public static bool GenerateMSbuildLogs = bool.TryParse(Environment.GetEnvironmentVariable("ASPNETCORE_GENERATE_BINLOG"), out var result) && result || Debugger.IsAttached;

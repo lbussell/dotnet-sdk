@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.Build.Traversal">
+
+  <!--
+    Restores and builds 100% of the active PR test projects matching test/UnitTests.proj
+    (excluding AoT, MSI-install, disabled dotnet-format.UnitTests, and TestAssets), plus
+    Microsoft.DotNet.MSBuildSdkResolver on Windows for FullFramework desktop MSBuild testing.
+
+    Used by .github/workflows/pr-validation-bake.yml so every test project in the repo is
+    pre-restored and pre-compiled in the main base snapshot with zero hand-maintained lists.
+  -->
+
+  <ItemGroup>
+    <_PrTestProject Include="$(RepoRoot)test\**\*.Tests.csproj"
+                    Exclude="$(RepoRoot)test\**\*.AoT.Tests.csproj;
+                             $(RepoRoot)test\TestAssets\**\*.csproj;
+                             $(RepoRoot)test\**\Approvals\**\*.csproj;
+                             $(RepoRoot)test\**\Snapshots\**\*.csproj;
+                             $(RepoRoot)test\dotnet-MsiInstallation.Tests\**\*.csproj" />
+    <_PrTestProject Include="$(RepoRoot)test\**\*UnitTests.csproj;$(RepoRoot)test\**\*IntegrationTests.csproj"
+                    Exclude="$(RepoRoot)test\TestAssets\**\*.csproj;
+                             $(RepoRoot)test\**\Approvals\**\*.csproj;
+                             $(RepoRoot)test\**\Snapshots\**\*.csproj;
+                             $(RepoRoot)test\dotnet-format.UnitTests\dotnet-format.UnitTests.csproj" />
+    <_PrTestProject Include="$(RepoRoot)src\Microsoft.CodeAnalysis.NetAnalyzers\tests\**\*.*Tests.csproj" />
+
+    <!-- Builds local testpackages/ feed (dotnet-hello, etc.) and SetupTestRoot.targets -->
+    <_PrTestProject Include="$(RepoRoot)test\Microsoft.NET.TestFramework\Microsoft.NET.TestFramework.csproj" />
+
+    <!-- Platform conditions matching test/UnitTests.proj -->
+    <_PrTestProject Remove="$(RepoRoot)test\dotnet-format.IntegrationTests\dotnet-format.IntegrationTests.csproj"
+                    Condition="!$([MSBuild]::IsOSPlatform('Linux'))" />
+    <_PrTestProject Remove="$(RepoRoot)test\dotnet-watch.Tests\dotnet-watch.Tests.csproj"
+                    Condition="$([MSBuild]::IsOSPlatform('OSX'))" />
+    <_PrTestProject Remove="$(RepoRoot)test\Microsoft.DotNet.MSBuildSdkResolver.Tests\Microsoft.DotNet.MSBuildSdkResolver.Tests.csproj"
+                    Condition="!$([MSBuild]::IsOSPlatform('Windows'))" />
+    <_PrTestProject Remove="$(RepoRoot)test\Microsoft.Win32.Msi.Tests\Microsoft.Win32.Msi.Tests.csproj"
+                    Condition="!$([MSBuild]::IsOSPlatform('Windows'))" />
+
+    <!-- Desktop MSBuild SDK resolver needed by TestFullMSBuild=true on Windows -->
+    <_PrTestProject Include="$(RepoRoot)src\Resolvers\Microsoft.DotNet.MSBuildSdkResolver\Microsoft.DotNet.MSBuildSdkResolver.csproj"
+                    Condition="$([MSBuild]::IsOSPlatform('Windows'))" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="@(_PrTestProject)" />
+  </ItemGroup>
+
+</Project>

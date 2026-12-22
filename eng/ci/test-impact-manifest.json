@@ -1,0 +1,877 @@
+{
+  "$schema": "test-impact-manifest-v1",
+  "description": "Audited runtime SDK-surface impact manifest for scripts/SelectAffectedTests.cs. Combined with the automatic static MSBuild dependency graph (<ProjectReference>, <Compile Include>, <Import>, .shproj/.projitems) to guarantee zero missed tests.",
+  "docsOnlyPatterns": [
+    "**/*.md",
+    "LICENSE.TXT",
+    "THIRD-PARTY-NOTICES.TXT",
+    "CODEOWNERS",
+    "CODE-OF-CONDUCT.md",
+    "SECURITY.md",
+    "exclusion.dic",
+    "es-metadata.yml",
+    "*.code-workspace",
+    "*.slnf",
+    "*.slnx",
+    ".gitignore",
+    ".gitattributes",
+    ".sscignore",
+    ".vsconfig",
+    ".agents/**",
+    ".claude/**",
+    ".devcontainer/**",
+    ".vscode/**",
+    ".github/**",
+    "documentation/**"
+  ],
+  "docsOnlyExceptions": [
+    "documentation/TemplateEngine/Samples/**"
+  ],
+  "globalFallbackPatterns": [
+    "Directory.Build.props",
+    "Directory.Build.targets",
+    "Directory.Packages.props",
+    "global.json",
+    "NuGet.config",
+    "testAsset.props",
+    ".editorconfig",
+    "build/**",
+    "build.cmd",
+    "build.sh",
+    "restore.cmd",
+    "restore.sh",
+    "test.cmd",
+    "test.sh",
+    "eng/Version.Details.xml",
+    "eng/Version.Details.props",
+    "eng/Versions.props",
+    "eng/ManualVersions.props",
+    "eng/Packages.props",
+    "eng/Build.props",
+    "eng/Publishing.props",
+    "eng/Signing.props",
+    "eng/MSBuildTaskAuthoringAnalyzer.props",
+    "eng/build.*",
+    "eng/restore*",
+    "eng/configure-toolset.*",
+    "eng/sdk-tools.*",
+    "eng/common/**",
+    "eng/ci/RestoreRedist.proj",
+    "eng/ci/test-impact-manifest.json",
+    "src/Layout/**",
+    "src/SourceBuild/**",
+    "src/Microsoft.Net.Sdk.Compilers.Toolset/**",
+    "test/Directory.Build.props",
+    "test/Directory.Build.targets",
+    "test/UnitTests.proj",
+    "test/ConditionalTests.*",
+    "test/testconfig.json",
+    "test/test-runner/**",
+    "test/HelixTasks/**",
+    "test/Microsoft.NET.TestFramework/**",
+    "test/Microsoft.NET.TestFramework.MSTest/**",
+    "test/Microsoft.DotNet.Test.MSTest.Utilities/**",
+    "test/Msbuild.Tests.Utilities/**",
+    "test/TelemetryStdOutLogger/**",
+    "test/Microsoft.DotNet.Tools.Tests.ComponentMocks/**",
+    "test/TestAssets/TestAssets.proj",
+    "test/TestAssets/Directory.Build.*",
+    "test/TestAssets/ProjectConstruction/**"
+  ],
+  "infrastructureTestPatterns": [
+    "scripts/**",
+    "eng/ci/test-durations.json"
+  ],
+  "testAssetPrefixMappings": [
+    {
+      "prefix": "test/TestAssets/dotnet-format/",
+      "tests": [
+        "test/dotnet-format.IntegrationTests/dotnet-format.IntegrationTests.csproj"
+      ]
+    },
+    {
+      "prefix": "test/TestAssets/WasmOverride/",
+      "tests": [
+        "test/Microsoft.NET.Sdk.BlazorWebAssembly.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.Tests.csproj",
+        "test/Microsoft.NET.Sdk.BlazorWebAssembly.AoT.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.AoT.Tests.csproj",
+        "test/Microsoft.NET.Sdk.Razor.Tests/Microsoft.NET.Sdk.Razor.Tests.csproj",
+        "test/Microsoft.NET.Sdk.StaticWebAssets.Tests/Microsoft.NET.Sdk.StaticWebAssets.Tests.csproj",
+        "test/Microsoft.NET.Sdk.Web.Tests/Microsoft.NET.Sdk.Web.Tests.csproj"
+      ]
+    },
+    {
+      "prefix": "test/TestAssets/TestPackages/TemplateEngine/",
+      "surfaces": [
+        "TemplateEngine"
+      ]
+    },
+    {
+      "prefix": "test/TestAssets/TestPackages/dotnet-new/",
+      "tests": [
+        "test/dotnet-new.IntegrationTests/dotnet-new.IntegrationTests.csproj"
+      ]
+    },
+    {
+      "prefix": "test/TestAssets/TestWorkloads/",
+      "tests": [
+        "test/dotnet.Tests/dotnet.Tests.csproj",
+        "test/Microsoft.NET.Sdk.WorkloadManifestReader.Tests/Microsoft.NET.Sdk.WorkloadManifestReader.Tests.csproj",
+        "test/EndToEnd.Tests/EndToEnd.Tests.csproj"
+      ]
+    },
+    {
+      "prefix": "test/TestAssets/TestReleases/",
+      "tests": [
+        "test/dotnet.Tests/dotnet.Tests.csproj"
+      ]
+    },
+    {
+      "prefix": "test/TestAssets/InstallationScriptTests/",
+      "tests": [
+        "test/EndToEnd.Tests/EndToEnd.Tests.csproj",
+        "test/dotnet.Tests/dotnet.Tests.csproj"
+      ]
+    }
+  ],
+  "surfaces": {
+    "NetAnalyzers": {
+      "description": "Microsoft.CodeAnalysis.NetAnalyzers CA#### code analyzers and fixers",
+      "pathPatterns": [
+        "src/Microsoft.CodeAnalysis.NetAnalyzers/**"
+      ],
+      "tests": [
+        "src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests.csproj"
+      ]
+    },
+    "NetAnalyzersPackaging": {
+      "description": "NetAnalyzers MSBuild props/targets/package integration with Microsoft.NET.Sdk",
+      "matchChangedFilesOnly": true,
+      "pathPatterns": [
+        "src/Microsoft.CodeAnalysis.NetAnalyzers/src/Microsoft.CodeAnalysis.NetAnalyzers.Package.csproj",
+        "src/Microsoft.CodeAnalysis.NetAnalyzers/src/**/*.props",
+        "src/Microsoft.CodeAnalysis.NetAnalyzers/src/**/*.targets"
+      ],
+      "tests": [
+        "src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests.csproj",
+        "test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj"
+      ]
+    },
+    "Containers": {
+      "description": "Microsoft.NET.Build.Containers SDK container publishing tasks, targets, and packaging",
+      "pathPatterns": [
+        "src/Containers/**",
+        "src/Microsoft.Extensions.Logging.MSBuild/**"
+      ],
+      "tests": [
+        "test/Microsoft.NET.Build.Containers.UnitTests/Microsoft.NET.Build.Containers.UnitTests.csproj",
+        "test/Microsoft.NET.Build.Containers.IntegrationTests/Microsoft.NET.Build.Containers.IntegrationTests.csproj"
+      ]
+    },
+    "StaticWebAssetsSdk": {
+      "description": "StaticWebAssets SDK tasks, tool, and targets (consumed at runtime by StaticWebAssets, Razor, BlazorWebAssembly, Web, and dotnet-watch HotReload)",
+      "pathPatterns": [
+        "src/StaticWebAssetsSdk/**"
+      ],
+      "tests": [
+        "test/Microsoft.NET.Sdk.StaticWebAssets.Tests/Microsoft.NET.Sdk.StaticWebAssets.Tests.csproj",
+        "test/Microsoft.NET.Sdk.Razor.Tests/Microsoft.NET.Sdk.Razor.Tests.csproj",
+        "test/Microsoft.NET.Sdk.BlazorWebAssembly.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.Tests.csproj",
+        "test/Microsoft.NET.Sdk.BlazorWebAssembly.AoT.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.AoT.Tests.csproj",
+        "test/Microsoft.NET.Sdk.Web.Tests/Microsoft.NET.Sdk.Web.Tests.csproj",
+        "test/dotnet-watch.Tests/dotnet-watch.Tests.csproj"
+      ]
+    },
+    "RazorSdk": {
+      "description": "Razor SDK tasks, tool, and targets",
+      "pathPatterns": [
+        "src/RazorSdk/**"
+      ],
+      "tests": [
+        "test/Microsoft.NET.Sdk.Razor.Tests/Microsoft.NET.Sdk.Razor.Tests.csproj",
+        "test/Microsoft.NET.Sdk.Razor.Tool.Tests/Microsoft.NET.Sdk.Razor.Tool.Tests.csproj",
+        "test/Microsoft.NET.Sdk.StaticWebAssets.Tests/Microsoft.NET.Sdk.StaticWebAssets.Tests.csproj",
+        "test/Microsoft.NET.Sdk.BlazorWebAssembly.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.Tests.csproj",
+        "test/Microsoft.NET.Sdk.BlazorWebAssembly.AoT.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.AoT.Tests.csproj",
+        "test/Microsoft.NET.Sdk.Web.Tests/Microsoft.NET.Sdk.Web.Tests.csproj",
+        "test/dotnet-watch.Tests/dotnet-watch.Tests.csproj"
+      ]
+    },
+    "BlazorWasmSdk": {
+      "description": "BlazorWebAssembly and WebAssembly SDK tasks, tool, and targets",
+      "pathPatterns": [
+        "src/BlazorWasmSdk/**",
+        "src/WasmSdk/**"
+      ],
+      "tests": [
+        "test/Microsoft.NET.Sdk.BlazorWebAssembly.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.Tests.csproj",
+        "test/Microsoft.NET.Sdk.BlazorWebAssembly.AoT.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.AoT.Tests.csproj",
+        "test/Microsoft.NET.Sdk.StaticWebAssets.Tests/Microsoft.NET.Sdk.StaticWebAssets.Tests.csproj",
+        "test/Microsoft.NET.Sdk.Razor.Tests/Microsoft.NET.Sdk.Razor.Tests.csproj",
+        "test/Microsoft.NET.Sdk.Web.Tests/Microsoft.NET.Sdk.Web.Tests.csproj",
+        "test/dotnet-watch.Tests/dotnet-watch.Tests.csproj"
+      ]
+    },
+    "WebSdk": {
+      "description": "Web, Worker, Publish, and ProjectSystem SDK tasks and targets",
+      "pathPatterns": [
+        "src/WebSdk/**"
+      ],
+      "tests": [
+        "test/Microsoft.NET.Sdk.Web.Tests/Microsoft.NET.Sdk.Web.Tests.csproj",
+        "test/Microsoft.NET.Sdk.Publish.Tasks.Tests/Microsoft.NET.Sdk.Publish.Tasks.Tests.csproj",
+        "test/Microsoft.NET.Sdk.StaticWebAssets.Tests/Microsoft.NET.Sdk.StaticWebAssets.Tests.csproj",
+        "test/Microsoft.NET.Sdk.Razor.Tests/Microsoft.NET.Sdk.Razor.Tests.csproj",
+        "test/Microsoft.NET.Sdk.BlazorWebAssembly.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.Tests.csproj",
+        "test/Microsoft.NET.Publish.Tests/Microsoft.NET.Publish.Tests.csproj"
+      ]
+    },
+    "DotnetWatch": {
+      "description": "dotnet-watch, HotReload agent/client/middleware, BrowserRefresh, DeltaApplier, and AspireService",
+      "pathPatterns": [
+        "src/Dotnet.Watch/**"
+      ],
+      "tests": [
+        "test/dotnet-watch.Tests/dotnet-watch.Tests.csproj",
+        "test/Microsoft.AspNetCore.Watch.BrowserRefresh.Tests/Microsoft.AspNetCore.Watch.BrowserRefresh.Tests.csproj",
+        "test/Microsoft.DotNet.HotReload.Client.Tests/Microsoft.DotNet.HotReload.Client.Tests.csproj",
+        "test/Microsoft.DotNet.HotReload.Watch.Aspire.Tests/Microsoft.DotNet.HotReload.Watch.Aspire.Tests.csproj",
+        "test/Microsoft.Extensions.DotNetDeltaApplier.Tests/Microsoft.Extensions.DotNetDeltaApplier.Tests.csproj",
+        "test/Microsoft.WebTools.AspireService.Tests/Microsoft.WebTools.AspireService.Tests.csproj"
+      ]
+    },
+    "DotnetFormat": {
+      "description": "dotnet-format tool and CLI format command",
+      "pathPatterns": [
+        "src/Dotnet.Format/**",
+        "src/Cli/dotnet/Commands/Format/**"
+      ],
+      "tests": [
+        "test/dotnet-format.IntegrationTests/dotnet-format.IntegrationTests.csproj"
+      ]
+    },
+    "Compatibility": {
+      "description": "ApiCompat, ApiDiff, GenAPI, PackageValidation, and ApiSymbolExtensions",
+      "pathPatterns": [
+        "src/Compatibility/**"
+      ],
+      "tests": [
+        "test/Compatibility/ApiCompat/Microsoft.DotNet.ApiCompat.IntegrationTests/Microsoft.DotNet.ApiCompat.IntegrationTests.csproj",
+        "test/Compatibility/ApiCompat/Microsoft.DotNet.ApiCompat.Tests/Microsoft.DotNet.ApiCompat.Tests.csproj",
+        "test/Compatibility/ApiCompat/Microsoft.DotNet.ApiCompatibility.Tests/Microsoft.DotNet.ApiCompatibility.Tests.csproj",
+        "test/Compatibility/ApiCompat/Microsoft.DotNet.PackageValidation.Tests/Microsoft.DotNet.PackageValidation.Tests.csproj",
+        "test/Compatibility/ApiDiff/Microsoft.DotNet.ApiDiff.IntegrationTests/Microsoft.DotNet.ApiDiff.IntegrationTests.csproj",
+        "test/Compatibility/ApiDiff/Microsoft.DotNet.ApiDiff.Tests/Microsoft.DotNet.ApiDiff.Tests.csproj",
+        "test/Compatibility/GenAPI/Microsoft.DotNet.GenAPI.IntegrationTests/Microsoft.DotNet.GenAPI.IntegrationTests.csproj",
+        "test/Compatibility/GenAPI/Microsoft.DotNet.GenAPI.Tests/Microsoft.DotNet.GenAPI.Tests.csproj",
+        "test/Compatibility/Microsoft.DotNet.ApiSymbolExtensions.Tests/Microsoft.DotNet.ApiSymbolExtensions.Tests.csproj"
+      ]
+    },
+    "TemplateEngine": {
+      "description": "Template Engine libraries, authoring tools, bundled templates, and dotnet new integration",
+      "pathPatterns": [
+        "src/TemplateEngine/**",
+        "template_feed/**",
+        "documentation/TemplateEngine/Samples/**"
+      ],
+      "tests": [
+        "test/TemplateEngine/Microsoft.TemplateEngine.Authoring.CLI.IntegrationTests/Microsoft.TemplateEngine.Authoring.CLI.IntegrationTests.csproj",
+        "test/TemplateEngine/Microsoft.TemplateEngine.Authoring.CLI.UnitTests/Microsoft.TemplateEngine.Authoring.CLI.UnitTests.csproj",
+        "test/TemplateEngine/Microsoft.TemplateEngine.Authoring.Tasks.IntegrationTests/Microsoft.TemplateEngine.Authoring.Tasks.IntegrationTests.csproj",
+        "test/TemplateEngine/Microsoft.TemplateEngine.Authoring.Templates.IntegrationTests/Microsoft.TemplateEngine.Authoring.Templates.IntegrationTests.csproj",
+        "test/TemplateEngine/Microsoft.TemplateEngine.Authoring.TemplateVerifier.IntegrationTests/Microsoft.TemplateEngine.Authoring.TemplateVerifier.IntegrationTests.csproj",
+        "test/TemplateEngine/Microsoft.TemplateEngine.Authoring.TemplateVerifier.UnitTests/Microsoft.TemplateEngine.Authoring.TemplateVerifier.UnitTests.csproj",
+        "test/TemplateEngine/Microsoft.TemplateEngine.Core.UnitTests/Microsoft.TemplateEngine.Core.UnitTests.csproj",
+        "test/TemplateEngine/Microsoft.TemplateEngine.Edge.UnitTests/Microsoft.TemplateEngine.Edge.UnitTests.csproj",
+        "test/TemplateEngine/Microsoft.TemplateEngine.IDE.IntegrationTests/Microsoft.TemplateEngine.IDE.IntegrationTests.csproj",
+        "test/TemplateEngine/Microsoft.TemplateEngine.Orchestrator.RunnableProjects.UnitTests/Microsoft.TemplateEngine.Orchestrator.RunnableProjects.UnitTests.csproj",
+        "test/TemplateEngine/Microsoft.TemplateEngine.TemplateLocalizer.Core.UnitTests/Microsoft.TemplateEngine.TemplateLocalizer.Core.UnitTests.csproj",
+        "test/TemplateEngine/Microsoft.TemplateEngine.Utils.UnitTests/Microsoft.TemplateEngine.Utils.UnitTests.csproj",
+        "test/TemplateEngine/Microsoft.TemplateSearch.Common.UnitTests/Microsoft.TemplateSearch.Common.UnitTests.csproj",
+        "test/TemplateEngine/Microsoft.TemplateSearch.TemplateDiscovery.IntegrationTests/Microsoft.TemplateSearch.TemplateDiscovery.IntegrationTests.csproj",
+        "test/Microsoft.TemplateEngine.Cli.UnitTests/Microsoft.TemplateEngine.Cli.UnitTests.csproj",
+        "test/dotnet-new.IntegrationTests/dotnet-new.IntegrationTests.csproj"
+      ]
+    },
+    "TemplateEngineCli": {
+      "description": "Microsoft.TemplateEngine.Cli (dotnet new CLI bridge)",
+      "pathPatterns": [
+        "src/Cli/Microsoft.TemplateEngine.Cli/**"
+      ],
+      "tests": [
+        "test/Microsoft.TemplateEngine.Cli.UnitTests/Microsoft.TemplateEngine.Cli.UnitTests.csproj",
+        "test/dotnet-new.IntegrationTests/dotnet-new.IntegrationTests.csproj",
+        "test/dotnet.Tests/dotnet.Tests.csproj"
+      ]
+    },
+    "TemplateFeedCommon": {
+      "description": "Bundled console/classlib/item templates also exercised by EndToEnd.Tests",
+      "pathPatterns": [
+        "template_feed/Microsoft.DotNet.Common.*/**"
+      ],
+      "tests": [
+        "test/EndToEnd.Tests/EndToEnd.Tests.csproj"
+      ]
+    },
+    "CliResources": {
+      "description": "CLI resource generator and CoreUtils resources",
+      "pathPatterns": [
+        "src/Cli/Microsoft.DotNet.Cli.CoreUtils/**",
+        "src/Cli/Microsoft.DotNet.Cli.Resources.Generator/**"
+      ],
+      "tests": [
+        "test/Microsoft.DotNet.Cli.CoreUtils.Tests/Microsoft.DotNet.Cli.CoreUtils.Tests.csproj",
+        "test/Microsoft.DotNet.Cli.Resources.Generator.Tests/Microsoft.DotNet.Cli.Resources.Generator.Tests.csproj"
+      ]
+    },
+    "CliTelemetry": {
+      "description": "CLI telemetry pipeline and Azure Monitor exporter",
+      "pathPatterns": [
+        "src/Cli/dotnet/Telemetry/**"
+      ],
+      "tests": [
+        "test/Microsoft.DotNet.Cli.Telemetry.Tests/Microsoft.DotNet.Cli.Telemetry.Tests.csproj"
+      ]
+    },
+    "CliAot": {
+      "description": "Native AOT CLI driver and test suite",
+      "pathPatterns": [
+        "src/Cli/dotnet-aot/**",
+        "src/Cli/dn/**"
+      ],
+      "tests": [
+        "test/dotnet-aot.Tests/dotnet-aot.Tests.csproj",
+        "test/EndToEnd.Tests/EndToEnd.Tests.csproj"
+      ]
+    },
+    "CliCore": {
+      "description": "Core dotnet CLI driver, parser, commands, configurer, definitions, and abstractions",
+      "pathPatterns": [
+        "src/Cli/dotnet/**",
+        "src/Cli/Microsoft.DotNet.Cli.CommandLine/**",
+        "src/Cli/Microsoft.DotNet.Cli.Definitions/**",
+        "src/Cli/Microsoft.DotNet.Cli.InternalMicrosoft/**",
+        "src/Cli/Microsoft.DotNet.Configurer/**",
+        "src/Cli/Microsoft.DotNet.FileBasedPrograms/**",
+        "src/Cli/Microsoft.DotNet.InternalAbstractions/**"
+      ],
+      "tests": [
+        "test/dotnet.Tests/dotnet.Tests.csproj",
+        "test/ArgumentForwarding.Tests/ArgumentForwarding.Tests.csproj",
+        "test/Microsoft.DotNet.PackageInstall.Tests/Microsoft.DotNet.PackageInstall.Tests.csproj",
+        "test/EndToEnd.Tests/EndToEnd.Tests.csproj",
+        "test/dotnet-new.IntegrationTests/dotnet-new.IntegrationTests.csproj",
+        "test/msbuild.Integration.Tests/msbuild.Integration.Tests.csproj",
+        "test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj",
+        "test/Microsoft.NET.Clean.Tests/Microsoft.NET.Clean.Tests.csproj",
+        "test/Microsoft.NET.Rebuild.Tests/Microsoft.NET.Rebuild.Tests.csproj",
+        "test/Microsoft.NET.Restore.Tests/Microsoft.NET.Restore.Tests.csproj",
+        "test/Microsoft.NET.Pack.Tests/Microsoft.NET.Pack.Tests.csproj",
+        "test/Microsoft.NET.Publish.Tests/Microsoft.NET.Publish.Tests.csproj",
+        "test/Microsoft.NET.ToolPack.Tests/Microsoft.NET.ToolPack.Tests.csproj",
+        "test/Microsoft.NET.ILLink.Tests/Microsoft.NET.ILLink.Tests.csproj"
+      ]
+    },
+    "CliUtils": {
+      "description": "Microsoft.DotNet.Cli.Utils (shared across CLI, TestFramework, dotnet-watch, Containers, TemplateEngine.Cli)",
+      "pathPatterns": [
+        "src/Cli/Microsoft.DotNet.Cli.Utils/**"
+      ],
+      "tests": [
+        "test/Microsoft.DotNet.Cli.Utils.Tests/Microsoft.DotNet.Cli.Utils.Tests.csproj"
+      ]
+    },
+    "CoreBuildTasks": {
+      "description": "Microsoft.NET.Build.Tasks (executes inside every MSBuild SDK build/publish/pack/restore)",
+      "pathPatterns": [
+        "src/Tasks/Microsoft.NET.Build.Tasks/**"
+      ],
+      "tests": [
+        "test/Microsoft.NET.Build.Tasks.Tests/Microsoft.NET.Build.Tasks.Tests.csproj",
+        "test/Microsoft.NET.Build.Extensions.Tasks.Tests/Microsoft.NET.Build.Extensions.Tasks.Tests.csproj",
+        "test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj",
+        "test/Microsoft.NET.Clean.Tests/Microsoft.NET.Clean.Tests.csproj",
+        "test/Microsoft.NET.Rebuild.Tests/Microsoft.NET.Rebuild.Tests.csproj",
+        "test/Microsoft.NET.Restore.Tests/Microsoft.NET.Restore.Tests.csproj",
+        "test/Microsoft.NET.Pack.Tests/Microsoft.NET.Pack.Tests.csproj",
+        "test/Microsoft.NET.Publish.Tests/Microsoft.NET.Publish.Tests.csproj",
+        "test/Microsoft.NET.ToolPack.Tests/Microsoft.NET.ToolPack.Tests.csproj",
+        "test/Microsoft.NET.ILLink.Tests/Microsoft.NET.ILLink.Tests.csproj",
+        "test/EndToEnd.Tests/EndToEnd.Tests.csproj",
+        "test/msbuild.Integration.Tests/msbuild.Integration.Tests.csproj",
+        "test/dotnet.Tests/dotnet.Tests.csproj",
+        "test/dotnet-new.IntegrationTests/dotnet-new.IntegrationTests.csproj",
+        "test/Microsoft.NET.Sdk.StaticWebAssets.Tests/Microsoft.NET.Sdk.StaticWebAssets.Tests.csproj",
+        "test/Microsoft.NET.Sdk.Razor.Tests/Microsoft.NET.Sdk.Razor.Tests.csproj",
+        "test/Microsoft.NET.Sdk.BlazorWebAssembly.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.Tests.csproj",
+        "test/Microsoft.NET.Sdk.Web.Tests/Microsoft.NET.Sdk.Web.Tests.csproj",
+        "test/Microsoft.NET.Build.Containers.IntegrationTests/Microsoft.NET.Build.Containers.IntegrationTests.csproj",
+        "test/dotnet-watch.Tests/dotnet-watch.Tests.csproj",
+        "test/Compatibility/ApiCompat/Microsoft.DotNet.ApiCompat.IntegrationTests/Microsoft.DotNet.ApiCompat.IntegrationTests.csproj",
+        "test/Compatibility/ApiCompat/Microsoft.DotNet.PackageValidation.Tests/Microsoft.DotNet.PackageValidation.Tests.csproj",
+        "test/Compatibility/GenAPI/Microsoft.DotNet.GenAPI.IntegrationTests/Microsoft.DotNet.GenAPI.IntegrationTests.csproj"
+      ]
+    },
+    "SharedTasksCommon": {
+      "description": "Shared src/Tasks/Common files compiled via <Compile Include>/<EmbeddedResource>/<None> into Build.Tasks, Build.Extensions.Tasks, ApiCompat.Task, GenAPI.Task, StaticWebAssets.Tasks, dotnet, etc. (resolved precisely by static MSBuild graph; unreferenced files trigger fallback)",
+      "pathPatterns": [
+        "src/Tasks/Common/**"
+      ],
+      "tests": []
+    },
+    "BuildExtensionsTasks": {
+      "description": "Microsoft.NET.Build.Extensions.Tasks (desktop/netstandard MSBuild extensions)",
+      "pathPatterns": [
+        "src/Tasks/Microsoft.NET.Build.Extensions.Tasks/**"
+      ],
+      "tests": [
+        "test/Microsoft.NET.Build.Extensions.Tasks.Tests/Microsoft.NET.Build.Extensions.Tasks.Tests.csproj",
+        "test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj",
+        "test/Microsoft.NET.Publish.Tests/Microsoft.NET.Publish.Tests.csproj"
+      ]
+    },
+    "SdkTasks": {
+      "description": "Internal SDK layout build tasks (sdk-tasks)",
+      "pathPatterns": [
+        "src/Tasks/sdk-tasks/**"
+      ],
+      "tests": [
+        "test/sdk-tasks.Tests/sdk-tasks.Tests.csproj",
+        "test/Microsoft.NET.Infrastructure.Tests/Microsoft.NET.Infrastructure.Tests.csproj",
+        "test/EndToEnd.Tests/EndToEnd.Tests.csproj"
+      ]
+    },
+    "Resolvers": {
+      "description": "MSBuild SDK resolvers, NativeWrapper, and WorkloadManifestReader",
+      "pathPatterns": [
+        "src/Resolvers/**"
+      ],
+      "tests": [
+        "test/Microsoft.DotNet.MSBuildSdkResolver.Tests/Microsoft.DotNet.MSBuildSdkResolver.Tests.csproj",
+        "test/Microsoft.DotNet.TemplateLocator.Tests/Microsoft.DotNet.TemplateLocator.Tests.csproj",
+        "test/Microsoft.NET.Sdk.WorkloadManifestReader.Tests/Microsoft.NET.Sdk.WorkloadManifestReader.Tests.csproj",
+        "test/EndToEnd.Tests/EndToEnd.Tests.csproj",
+        "test/msbuild.Integration.Tests/msbuild.Integration.Tests.csproj",
+        "test/dotnet.Tests/dotnet.Tests.csproj"
+      ]
+    },
+    "Workloads": {
+      "description": "Workload manifests and VS insertion packaging",
+      "pathPatterns": [
+        "src/Workloads/**"
+      ],
+      "tests": [
+        "test/Microsoft.NET.Sdk.WorkloadManifestReader.Tests/Microsoft.NET.Sdk.WorkloadManifestReader.Tests.csproj",
+        "test/dotnet.Tests/dotnet.Tests.csproj",
+        "test/EndToEnd.Tests/EndToEnd.Tests.csproj",
+        "test/Microsoft.NET.Infrastructure.Tests/Microsoft.NET.Infrastructure.Tests.csproj"
+      ]
+    },
+    "ProjectTools": {
+      "description": "Microsoft.DotNet.ProjectTools (file-based program / project evaluation utilities)",
+      "pathPatterns": [
+        "src/Microsoft.DotNet.ProjectTools/**"
+      ],
+      "tests": [
+        "test/dotnet.Tests/dotnet.Tests.csproj",
+        "test/dotnet-watch.Tests/dotnet-watch.Tests.csproj",
+        "test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj"
+      ]
+    },
+    "TemplateLocator": {
+      "description": "Microsoft.DotNet.TemplateLocator",
+      "pathPatterns": [
+        "src/Microsoft.DotNet.TemplateLocator/**"
+      ],
+      "tests": [
+        "test/Microsoft.DotNet.TemplateLocator.Tests/Microsoft.DotNet.TemplateLocator.Tests.csproj",
+        "test/Microsoft.DotNet.MSBuildSdkResolver.Tests/Microsoft.DotNet.MSBuildSdkResolver.Tests.csproj"
+      ]
+    },
+    "Win32Msi": {
+      "description": "Windows MSI interop library",
+      "pathPatterns": [
+        "src/Microsoft.Win32.Msi/**"
+      ],
+      "tests": [
+        "test/Microsoft.Win32.Msi.Tests/Microsoft.Win32.Msi.Tests.csproj",
+        "test/dotnet.Tests/dotnet.Tests.csproj"
+      ]
+    },
+    "StaticCompletions": {
+      "description": "System.CommandLine.StaticCompletions library",
+      "pathPatterns": [
+        "src/System.CommandLine.StaticCompletions/**"
+      ],
+      "tests": [
+        "test/System.CommandLine.StaticCompletions.Tests/System.CommandLine.StaticCompletions.Tests.csproj",
+        "test/dotnet.Tests/dotnet.Tests.csproj"
+      ]
+    },
+    "SharedCommon": {
+      "description": "Shared src/Common/*.cs files (static MSBuild graph maps exact <Compile Include> consumers; unreferenced files trigger fallback)",
+      "pathPatterns": [
+        "src/Common/**"
+      ],
+      "tests": []
+    }
+  },
+  "testProjects": {
+    "src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests.csproj": {
+      "surface": "NetAnalyzers",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/ArgumentForwarding.Tests/ArgumentForwarding.Tests.csproj": {
+      "surface": "CliCore",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Compatibility/ApiCompat/Microsoft.DotNet.ApiCompat.IntegrationTests/Microsoft.DotNet.ApiCompat.IntegrationTests.csproj": {
+      "surface": "Compatibility",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Compatibility/ApiCompat/Microsoft.DotNet.ApiCompat.Tests/Microsoft.DotNet.ApiCompat.Tests.csproj": {
+      "surface": "Compatibility",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Compatibility/ApiCompat/Microsoft.DotNet.ApiCompatibility.Tests/Microsoft.DotNet.ApiCompatibility.Tests.csproj": {
+      "surface": "Compatibility",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Compatibility/ApiCompat/Microsoft.DotNet.PackageValidation.Tests/Microsoft.DotNet.PackageValidation.Tests.csproj": {
+      "surface": "Compatibility",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Compatibility/ApiDiff/Microsoft.DotNet.ApiDiff.IntegrationTests/Microsoft.DotNet.ApiDiff.IntegrationTests.csproj": {
+      "surface": "Compatibility",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Compatibility/ApiDiff/Microsoft.DotNet.ApiDiff.Tests/Microsoft.DotNet.ApiDiff.Tests.csproj": {
+      "surface": "Compatibility",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Compatibility/GenAPI/Microsoft.DotNet.GenAPI.IntegrationTests/Microsoft.DotNet.GenAPI.IntegrationTests.csproj": {
+      "surface": "Compatibility",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Compatibility/GenAPI/Microsoft.DotNet.GenAPI.Tests/Microsoft.DotNet.GenAPI.Tests.csproj": {
+      "surface": "Compatibility",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Compatibility/Microsoft.DotNet.ApiSymbolExtensions.Tests/Microsoft.DotNet.ApiSymbolExtensions.Tests.csproj": {
+      "surface": "Compatibility",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/dotnet-aot.Tests/dotnet-aot.Tests.csproj": {
+      "surface": "CliAot",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/dotnet-format.IntegrationTests/dotnet-format.IntegrationTests.csproj": {
+      "surface": "DotnetFormat",
+      "requiresRedistBuild": true,
+      "platforms": ["linux"],
+      "architectures": ["x64"]
+    },
+    "test/dotnet-new.IntegrationTests/dotnet-new.IntegrationTests.csproj": {
+      "surface": "TemplateEngine",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/dotnet-watch.Tests/dotnet-watch.Tests.csproj": {
+      "surface": "DotnetWatch",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows"]
+    },
+    "test/dotnet.Tests/dotnet.Tests.csproj": {
+      "surface": "CliCore",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/EndToEnd.Tests/EndToEnd.Tests.csproj": {
+      "surface": "CliCore",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.AspNetCore.Watch.BrowserRefresh.Tests/Microsoft.AspNetCore.Watch.BrowserRefresh.Tests.csproj": {
+      "surface": "DotnetWatch",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.DotNet.Cli.CoreUtils.Tests/Microsoft.DotNet.Cli.CoreUtils.Tests.csproj": {
+      "surface": "CliResources",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.DotNet.Cli.Resources.Generator.Tests/Microsoft.DotNet.Cli.Resources.Generator.Tests.csproj": {
+      "surface": "CliResources",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.DotNet.Cli.Telemetry.Tests/Microsoft.DotNet.Cli.Telemetry.Tests.csproj": {
+      "surface": "CliTelemetry",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.DotNet.Cli.Utils.Tests/Microsoft.DotNet.Cli.Utils.Tests.csproj": {
+      "surface": "CliUtils",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.DotNet.HotReload.Client.Tests/Microsoft.DotNet.HotReload.Client.Tests.csproj": {
+      "surface": "DotnetWatch",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.DotNet.HotReload.Watch.Aspire.Tests/Microsoft.DotNet.HotReload.Watch.Aspire.Tests.csproj": {
+      "surface": "DotnetWatch",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.DotNet.MSBuildSdkResolver.Tests/Microsoft.DotNet.MSBuildSdkResolver.Tests.csproj": {
+      "surface": "Resolvers",
+      "requiresRedistBuild": true,
+      "platforms": ["windows"],
+      "fullFrameworkOnly": true
+    },
+    "test/Microsoft.DotNet.PackageInstall.Tests/Microsoft.DotNet.PackageInstall.Tests.csproj": {
+      "surface": "CliCore",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.DotNet.TemplateLocator.Tests/Microsoft.DotNet.TemplateLocator.Tests.csproj": {
+      "surface": "TemplateLocator",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.Extensions.DotNetDeltaApplier.Tests/Microsoft.Extensions.DotNetDeltaApplier.Tests.csproj": {
+      "surface": "DotnetWatch",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.Build.Containers.IntegrationTests/Microsoft.NET.Build.Containers.IntegrationTests.csproj": {
+      "surface": "Containers",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.Build.Containers.UnitTests/Microsoft.NET.Build.Containers.UnitTests.csproj": {
+      "surface": "Containers",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.Build.Extensions.Tasks.Tests/Microsoft.NET.Build.Extensions.Tasks.Tests.csproj": {
+      "surface": "BuildExtensionsTasks",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.Build.Tasks.Tests/Microsoft.NET.Build.Tasks.Tests.csproj": {
+      "surface": "CoreBuildTasks",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj": {
+      "surface": "CoreBuildTasks",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.Clean.Tests/Microsoft.NET.Clean.Tests.csproj": {
+      "surface": "CoreBuildTasks",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.ILLink.Tests/Microsoft.NET.ILLink.Tests.csproj": {
+      "surface": "CoreBuildTasks",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.Infrastructure.Tests/Microsoft.NET.Infrastructure.Tests.csproj": {
+      "surface": "SdkTasks",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.Pack.Tests/Microsoft.NET.Pack.Tests.csproj": {
+      "surface": "CoreBuildTasks",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.Publish.Tests/Microsoft.NET.Publish.Tests.csproj": {
+      "surface": "CoreBuildTasks",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.Rebuild.Tests/Microsoft.NET.Rebuild.Tests.csproj": {
+      "surface": "CoreBuildTasks",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.Restore.Tests/Microsoft.NET.Restore.Tests.csproj": {
+      "surface": "CoreBuildTasks",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.Sdk.BlazorWebAssembly.AoT.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.AoT.Tests.csproj": {
+      "surface": "BlazorWasmSdk",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"],
+      "optInCategory": "aot"
+    },
+    "test/Microsoft.NET.Sdk.BlazorWebAssembly.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.Tests.csproj": {
+      "surface": "BlazorWasmSdk",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.Sdk.Publish.Tasks.Tests/Microsoft.NET.Sdk.Publish.Tasks.Tests.csproj": {
+      "surface": "WebSdk",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.Sdk.Razor.Tests/Microsoft.NET.Sdk.Razor.Tests.csproj": {
+      "surface": "RazorSdk",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.Sdk.Razor.Tool.Tests/Microsoft.NET.Sdk.Razor.Tool.Tests.csproj": {
+      "surface": "RazorSdk",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.Sdk.StaticWebAssets.Tests/Microsoft.NET.Sdk.StaticWebAssets.Tests.csproj": {
+      "surface": "StaticWebAssetsSdk",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.Sdk.Web.Tests/Microsoft.NET.Sdk.Web.Tests.csproj": {
+      "surface": "WebSdk",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.Sdk.WorkloadManifestReader.Tests/Microsoft.NET.Sdk.WorkloadManifestReader.Tests.csproj": {
+      "surface": "Resolvers",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.NET.ToolPack.Tests/Microsoft.NET.ToolPack.Tests.csproj": {
+      "surface": "CoreBuildTasks",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.TemplateEngine.Cli.UnitTests/Microsoft.TemplateEngine.Cli.UnitTests.csproj": {
+      "surface": "TemplateEngine",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.WebTools.AspireService.Tests/Microsoft.WebTools.AspireService.Tests.csproj": {
+      "surface": "DotnetWatch",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/Microsoft.Win32.Msi.Tests/Microsoft.Win32.Msi.Tests.csproj": {
+      "surface": "Win32Msi",
+      "requiresRedistBuild": false,
+      "platforms": ["windows"]
+    },
+    "test/msbuild.Integration.Tests/msbuild.Integration.Tests.csproj": {
+      "surface": "CliCore",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/sdk-tasks.Tests/sdk-tasks.Tests.csproj": {
+      "surface": "SdkTasks",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/System.CommandLine.StaticCompletions.Tests/System.CommandLine.StaticCompletions.Tests.csproj": {
+      "surface": "StaticCompletions",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/TemplateEngine/Microsoft.TemplateEngine.Authoring.CLI.IntegrationTests/Microsoft.TemplateEngine.Authoring.CLI.IntegrationTests.csproj": {
+      "surface": "TemplateEngine",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/TemplateEngine/Microsoft.TemplateEngine.Authoring.CLI.UnitTests/Microsoft.TemplateEngine.Authoring.CLI.UnitTests.csproj": {
+      "surface": "TemplateEngine",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/TemplateEngine/Microsoft.TemplateEngine.Authoring.Tasks.IntegrationTests/Microsoft.TemplateEngine.Authoring.Tasks.IntegrationTests.csproj": {
+      "surface": "TemplateEngine",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/TemplateEngine/Microsoft.TemplateEngine.Authoring.Templates.IntegrationTests/Microsoft.TemplateEngine.Authoring.Templates.IntegrationTests.csproj": {
+      "surface": "TemplateEngine",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/TemplateEngine/Microsoft.TemplateEngine.Authoring.TemplateVerifier.IntegrationTests/Microsoft.TemplateEngine.Authoring.TemplateVerifier.IntegrationTests.csproj": {
+      "surface": "TemplateEngine",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/TemplateEngine/Microsoft.TemplateEngine.Authoring.TemplateVerifier.UnitTests/Microsoft.TemplateEngine.Authoring.TemplateVerifier.UnitTests.csproj": {
+      "surface": "TemplateEngine",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/TemplateEngine/Microsoft.TemplateEngine.Core.UnitTests/Microsoft.TemplateEngine.Core.UnitTests.csproj": {
+      "surface": "TemplateEngine",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/TemplateEngine/Microsoft.TemplateEngine.Edge.UnitTests/Microsoft.TemplateEngine.Edge.UnitTests.csproj": {
+      "surface": "TemplateEngine",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/TemplateEngine/Microsoft.TemplateEngine.IDE.IntegrationTests/Microsoft.TemplateEngine.IDE.IntegrationTests.csproj": {
+      "surface": "TemplateEngine",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/TemplateEngine/Microsoft.TemplateEngine.Orchestrator.RunnableProjects.UnitTests/Microsoft.TemplateEngine.Orchestrator.RunnableProjects.UnitTests.csproj": {
+      "surface": "TemplateEngine",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/TemplateEngine/Microsoft.TemplateEngine.TemplateLocalizer.Core.UnitTests/Microsoft.TemplateEngine.TemplateLocalizer.Core.UnitTests.csproj": {
+      "surface": "TemplateEngine",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/TemplateEngine/Microsoft.TemplateEngine.Utils.UnitTests/Microsoft.TemplateEngine.Utils.UnitTests.csproj": {
+      "surface": "TemplateEngine",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/TemplateEngine/Microsoft.TemplateSearch.Common.UnitTests/Microsoft.TemplateSearch.Common.UnitTests.csproj": {
+      "surface": "TemplateEngine",
+      "requiresRedistBuild": false,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/TemplateEngine/Microsoft.TemplateSearch.TemplateDiscovery.IntegrationTests/Microsoft.TemplateSearch.TemplateDiscovery.IntegrationTests.csproj": {
+      "surface": "TemplateEngine",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    },
+    "test/trustedroots.Tests/trustedroots.Tests.csproj": {
+      "surface": "SdkTasks",
+      "requiresRedistBuild": true,
+      "platforms": ["linux", "windows", "macos"]
+    }
+  },
+  "excludedFromDefaultCi": {
+    "test/dotnet-MsiInstallation.Tests/dotnet-MsiInstallation.Tests.csproj": "Excluded in test/UnitTests.proj: MSI installation tests do not run in Helix/CI.",
+    "test/dotnet-format.UnitTests/dotnet-format.UnitTests.csproj": "Excluded in test/UnitTests.proj: disabled, tracked by https://github.com/dotnet/sdk/issues/54249."
+  }
+}
