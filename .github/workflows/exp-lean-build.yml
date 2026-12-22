@@ -50,6 +50,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          echo "=== Runner CPU ==="
+          nproc
+          lscpu | grep -E 'Model name|CPU\(s\):|Thread|Core' || true
           SDK_VER=$(jq -r '.tools.dotnet' global.json)
           echo "Target bootstrap SDK: $SDK_VER"
           if [[ -d ".dotnet/sdk/$SDK_VER" ]]; then
@@ -165,7 +168,7 @@ jobs:
           INFO_OUT=$("$BUILT_DOTNET" --info)
           echo "$INFO_OUT"
           echo "$INFO_OUT" | grep -F "artifacts/bin/redist/$BUILD_CONFIG/dotnet/sdk/"
-          echo "$INFO_OUT" | grep -F "Experiment:        Exp1-Lean-PR-RunD-Release"
+          echo "$INFO_OUT" | grep -F "Experiment:        Exp1-Lean-PR-RunE-Release-Verified"
 
           echo "=== Built SDK new console + run ==="
           "$BUILT_DOTNET" new console --name SmokeApp -o "$SMOKE_DIR/SmokeApp"
@@ -176,14 +179,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          "$PWD/.dotnet/dotnet" test \
-            --project test/Microsoft.DotNet.Cli.CoreUtils.Tests/Microsoft.DotNet.Cli.CoreUtils.Tests.csproj \
+          "$PWD/.dotnet/dotnet" build \
+            test/Microsoft.DotNet.Cli.CoreUtils.Tests/Microsoft.DotNet.Cli.CoreUtils.Tests.csproj \
             -c "$BUILD_CONFIG" \
+            -m -nologo -v:minimal -nr:false \
             -p:RepoRoot="$PWD/" \
             -p:NuGetAudit=false \
             -p:RunAnalyzers=false \
             -p:EnforceCodeStyleInBuild=false \
             -p:EnableXlfLocalization=false
+
+          BUILT_DOTNET_DIR="$PWD/artifacts/bin/redist/$BUILD_CONFIG/dotnet"
+          TEST_DLL=$(find "artifacts/bin/Microsoft.DotNet.Cli.CoreUtils.Tests/$BUILD_CONFIG" -name "Microsoft.DotNet.Cli.CoreUtils.Tests.dll" | head -n 1)
+          echo "Running MTP test suite: $TEST_DLL using $BUILT_DOTNET_DIR/dotnet"
+          DOTNET_ROOT="$BUILT_DOTNET_DIR" DOTNET_MULTILEVEL_LOOKUP=0 \
+            "$BUILT_DOTNET_DIR/dotnet" exec "$TEST_DLL"
 
       - name: Report sizes and diagnostics
         shell: bash
