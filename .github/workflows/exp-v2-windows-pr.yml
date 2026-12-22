@@ -111,8 +111,10 @@ jobs:
               p_oras.stdout.close()
               p_zstd.stdout.close()
               _, tar_err = p_tar.communicate()
-              _, zstd_err = p_zstd.communicate()
-              _, oras_err = p_oras.communicate()
+              zstd_err = p_zstd.stderr.read()
+              p_zstd.wait()
+              oras_err = p_oras.stderr.read()
+              p_oras.wait()
               dt = time.perf_counter() - t0
               if p_oras.returncode != 0 or p_zstd.returncode != 0 or p_tar.returncode != 0:
                   raise RuntimeError(
@@ -378,7 +380,9 @@ jobs:
               p_zstd = subprocess.Popen(["zstd", "-dc", "--long=29"], stdin=p_oras.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
               p_tar = subprocess.Popen(["tar", "-C", workspace, "-xf", "-"], stdin=p_zstd.stdout, stderr=subprocess.PIPE)
               p_oras.stdout.close(); p_zstd.stdout.close()
-              _, tar_err = p_tar.communicate(); _, zstd_err = p_zstd.communicate(); _, oras_err = p_oras.communicate()
+              _, tar_err = p_tar.communicate()
+              zstd_err = p_zstd.stderr.read(); p_zstd.wait()
+              oras_err = p_oras.stderr.read(); p_oras.wait()
               dt = time.perf_counter() - t0
               if p_oras.returncode or p_zstd.returncode or p_tar.returncode:
                   raise RuntimeError(f"{title} failed: oras={p_oras.returncode} zstd={p_zstd.returncode} tar={p_tar.returncode} {oras_err} {zstd_err} {tar_err}")
@@ -503,7 +507,9 @@ jobs:
               p_zstd = subprocess.Popen(["zstd", "-dc", "--long=29"], stdin=p_oras.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
               p_tar = subprocess.Popen(["tar", "-C", workspace, "-xf", "-"], stdin=p_zstd.stdout, stderr=subprocess.PIPE)
               p_oras.stdout.close(); p_zstd.stdout.close()
-              _, tar_err = p_tar.communicate(); _, zstd_err = p_zstd.communicate(); _, oras_err = p_oras.communicate()
+              _, tar_err = p_tar.communicate()
+              zstd_err = p_zstd.stderr.read(); p_zstd.wait()
+              oras_err = p_oras.stderr.read(); p_oras.wait()
               dt = time.perf_counter() - t0
               if p_oras.returncode or p_zstd.returncode or p_tar.returncode:
                   raise RuntimeError(f"{title} failed: oras={p_oras.returncode} zstd={p_zstd.returncode} tar={p_tar.returncode}")
@@ -648,7 +654,9 @@ jobs:
               p_zstd = subprocess.Popen(["zstd", "-dc", "--long=29"], stdin=p_oras.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
               p_tar = subprocess.Popen(["tar", "-C", workspace, "-xf", "-"], stdin=p_zstd.stdout, stderr=subprocess.PIPE)
               p_oras.stdout.close(); p_zstd.stdout.close()
-              _, tar_err = p_tar.communicate(); _, zstd_err = p_zstd.communicate(); _, oras_err = p_oras.communicate()
+              _, tar_err = p_tar.communicate()
+              zstd_err = p_zstd.stderr.read(); p_zstd.wait()
+              oras_err = p_oras.stderr.read(); p_oras.wait()
               dt = time.perf_counter() - t0
               if p_oras.returncode or p_zstd.returncode or p_tar.returncode:
                   raise RuntimeError(f"{title} failed")
