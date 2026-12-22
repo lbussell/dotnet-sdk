@@ -401,9 +401,9 @@ jobs:
           cp -a /opt/sdk-cache/artifacts/bin/Microsoft.NET.Sdk.BlazorWebAssembly.Tests "$PWD/artifacts/bin/"
           cp -a /opt/sdk-cache/artifacts/bin/dotnet-new.IntegrationTests "$PWD/artifacts/bin/"
 
-          # Remove any incomplete SDK folder created during build (e.g. 12.0.100-dev) and patch Release TemplateEngine.Core into real SDK
+          # Remove any incomplete SDK folder created during build (e.g. 12.0.100-dev lacking dotnet.runtimeconfig.json)
           for d in /opt/sdk-cache/artifacts/bin/redist/Debug/dotnet/sdk/*; do
-            if [ -d "$d" ] && [ ! -f "$d/dotnet.dll" ]; then
+            if [ -d "$d" ] && [ ! -f "$d/dotnet.runtimeconfig.json" ]; then
               echo "Removing incomplete SDK dir: $d"
               rm -rf "$d"
             fi
