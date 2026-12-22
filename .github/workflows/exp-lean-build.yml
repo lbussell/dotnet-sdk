@@ -160,6 +160,7 @@ jobs:
           INFO_OUT=$("$BUILT_DOTNET" --info)
           echo "$INFO_OUT"
           echo "$INFO_OUT" | grep -F "artifacts/bin/redist/$BUILD_CONFIG/dotnet/sdk/"
+          echo "$INFO_OUT" | grep -F "Experiment:        Exp1-Lean-PR-Build"
 
           echo "=== Built SDK new console + run ==="
           "$BUILT_DOTNET" new console --name SmokeApp -o "$SMOKE_DIR/SmokeApp"
