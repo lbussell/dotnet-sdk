@@ -505,3 +505,105 @@ jobs:
 
           echo "=== Verify pushed OCI manifest ==="
           oras manifest fetch "${ORAS_REPO}:${ORAS_TAG}"
+
+  repack-build-dmg:
+    name: Repack Base Build PAX Tar -> APFS DMG (ORAS)
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[repack-dmg]')
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - name: Install ORAS, pull :base build tar into 3.8 GiB APFS DMG, self-test -shadow, push :base-build-dmg
+        shell: bash
+        run: |
+          set -euo pipefail
+          T0=$(python3 -c 'import time; print(int(time.time()*1000))')
+
+          if ! command -v oras >/dev/null 2>&1; then
+            ORAS_ARCH="darwin_arm64"
+            if [[ "$(uname -m)" == "x86_64" ]]; then ORAS_ARCH="darwin_amd64"; fi
+            mkdir -p "$RUNNER_TEMP/bin"
+            curl -sSL --retry 3 \
+              "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_${ORAS_ARCH}.tar.gz" \
+              | tar -xz -C "$RUNNER_TEMP/bin" oras
+            chmod +x "$RUNNER_TEMP/bin/oras"
+            export PATH="$RUNNER_TEMP/bin:$PATH"
+          fi
+          if ! command -v zstd >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install zstd
+          fi
+          echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+          MANIFEST=$(oras manifest fetch "${ORAS_REPO}:${ORAS_TAG}")
+          read -r BUILD_DIGEST BUILD_SIZE <<< "$(echo "$MANIFEST" | python3 -c '
+          import json, sys
+          m = json.load(sys.stdin)
+          for l in m.get("layers", []):
+              if l.get("annotations", {}).get("org.opencontainers.image.title") == "macos-build.tar.zst":
+                  print(l["digest"], l["size"])
+                  break
+          ')"
+          echo "Source macos-build.tar.zst: $BUILD_SIZE bytes ($BUILD_DIGEST)"
+
+          rm -rf "$RUNNER_TEMP/macos-build.dmg" "$RUNNER_TEMP/build-mnt" "$RUNNER_TEMP/dmg-staging"
+          mkdir -p "$RUNNER_TEMP/build-mnt" "$RUNNER_TEMP/dmg-staging"
+
+          # Create 3.8 GiB APFS UDIF image (~2.45 GiB data + ~1.35 GiB free space for PR -shadow writes).
+          hdiutil create -size 3800m -fs APFS -volname v2-build -type UDIF "$RUNNER_TEMP/macos-build.dmg"
+          hdiutil attach -nobrowse -noverify -mountpoint "$RUNNER_TEMP/build-mnt" "$RUNNER_TEMP/macos-build.dmg"
+          touch "$RUNNER_TEMP/build-mnt/.metadata_never_index"
+
+          # Stream PAX tar directly into the mounted APFS volume (preserving exact nanosecond mtimes!).
+          oras blob fetch --output - "${ORAS_REPO}@${BUILD_DIGEST}" \
+            | zstd -dc --long=30 \
+            | tar -xpf - --strip-components=1 -C "$RUNNER_TEMP/build-mnt"
+          cp "$RUNNER_TEMP/build-mnt/.v2-base-state.json" "$RUNNER_TEMP/dmg-staging/base-meta.json"
+          df -h "$RUNNER_TEMP/build-mnt"
+          sync
+          hdiutil detach "$RUNNER_TEMP/build-mnt" || hdiutil detach -force "$RUNNER_TEMP/build-mnt"
+          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "Extracted into APFS DMG in $(( (T1 - T0) / 1000 )).$(printf '%03d' $(( (T1 - T0) % 1000 )))s"
+
+          # Self-test -shadow writable CoW mount + nanosecond mtime preservation!
+          mkdir -p "$RUNNER_TEMP/shadow-mnt"
+          hdiutil attach -shadow "$RUNNER_TEMP/test.shadow" -nobrowse -noverify \
+            -mountpoint "$RUNNER_TEMP/shadow-mnt" "$RUNNER_TEMP/macos-build.dmg"
+          touch "$RUNNER_TEMP/shadow-mnt/.shadow-write-probe"
+          python3 - "$RUNNER_TEMP/dmg-staging/base-meta.json" "$RUNNER_TEMP/shadow-mnt" <<'PY'
+          import json, os, sys
+          with open(sys.argv[1]) as f: s = json.load(f)
+          for k in ("sample_output_file", "sample_redist_dll"):
+              info = s.get(k)
+              if info:
+                  p = info["path"].replace("artifacts/", sys.argv[2] + "/", 1)
+                  actual = os.stat(p).st_mtime_ns
+                  saved = int(info["mtime_ns"])
+                  print(f"[shadow-probe] {k}: saved={saved} mounted={actual} exact={actual == saved}")
+                  assert actual == saved, f"mtime mismatch on {k}"
+          PY
+          hdiutil detach "$RUNNER_TEMP/shadow-mnt" || hdiutil detach -force "$RUNNER_TEMP/shadow-mnt"
+          rm -rf "$RUNNER_TEMP/shadow-mnt" "$RUNNER_TEMP/test.shadow"
+
+          # Compress APFS build DMG with zstd --long=30 (zero blocks + duplicate SDK layouts collapse cleanly).
+          zstd -T0 -3 --long=30 "$RUNNER_TEMP/macos-build.dmg" -o "$RUNNER_TEMP/dmg-staging/macos-build.dmg.zst"
+          DMG_BYTES=$(stat -f%z "$RUNNER_TEMP/dmg-staging/macos-build.dmg.zst")
+          T2=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "macos-build.dmg.zst: $(python3 -c "print(f'{${DMG_BYTES}/(1024*1024):.2f} MiB')") compressed in $(( (T2 - T1) / 1000 )).$(printf '%03d' $(( (T2 - T1) % 1000 )))s"
+
+          (
+            cd "$RUNNER_TEMP/dmg-staging"
+            oras push \
+              --artifact-type "application/vnd.dotnet.sdk.ci-cache-build-dmg.v2" \
+              --annotation "org.opencontainers.image.source=https://github.com/lbussell/dotnet-sdk" \
+              "${ORAS_REPO}:base-build-dmg" \
+              macos-build.dmg.zst:application/vnd.dotnet.sdk.build+dmg.zst \
+              base-meta.json:application/vnd.dotnet.sdk.meta+json
+          )
+          T3=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "Pushed :base-build-dmg in $(( (T3 - T2) / 1000 )).$(printf '%03d' $(( (T3 - T2) % 1000 )))s"
+
+      - name: Cleanup APFS mounts
+        if: always()
+        shell: bash
+        run: |
+          hdiutil detach -force "$RUNNER_TEMP/build-mnt" 2>/dev/null || true
+          hdiutil detach -force "$RUNNER_TEMP/shadow-mnt" 2>/dev/null || true

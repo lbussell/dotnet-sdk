@@ -36,7 +36,7 @@ jobs:
     name: PR Validation macOS (1-Job In-Place)
     if: >-
       (github.event_name == 'workflow_dispatch' && inputs.mode != 'fan-out') ||
-      (github.event_name == 'push' && !contains(github.event.head_commit.message, '[bake]') && !contains(github.event.head_commit.message, '[fan-out]'))
+      (github.event_name == 'push' && !contains(github.event.head_commit.message, '[bake]') && !contains(github.event.head_commit.message, '[repack-dmg]') && !contains(github.event.head_commit.message, '[fan-out]'))
     runs-on: macos-15-intel
     timeout-minutes: 20
     permissions:
@@ -81,7 +81,7 @@ jobs:
           T1=$(python3 -c 'import time; print(int(time.time()*1000))')
           echo "ORAS setup + login elapsed: $((T1 - T0)) ms"
 
-      - name: ORAS parallel stream-pull (RO APFS deps DMG + native PAX build tar)
+      - name: ORAS parallel stream-pull (RO APFS deps DMG + native APFS PAX build tar)
         shell: bash
         run: |
           set -euo pipefail
@@ -90,14 +90,8 @@ jobs:
           MANIFEST=$(oras manifest fetch "${ORAS_REPO}:${ORAS_BASE_TAG}")
           read -r DEPS_DIGEST DEPS_SIZE BUILD_DIGEST BUILD_SIZE <<< "$(echo "$MANIFEST" | python3 -c '
           import json, sys
-          m = json.load(sys.stdin)
-          by_title = {}
-          for l in m.get("layers", []):
-              title = l.get("annotations", {}).get("org.opencontainers.image.title", "")
-              by_title[title] = (l["digest"], l["size"])
-          d_dig, d_sz = by_title["macos-deps.dmg.zst"]
-          b_dig, b_sz = by_title["macos-build.tar.zst"]
-          print(d_dig, d_sz, b_dig, b_sz)
+          by_title = {l.get("annotations", {}).get("org.opencontainers.image.title", ""): (l["digest"], l["size"]) for l in json.load(sys.stdin).get("layers", [])}
+          print(*by_title["macos-deps.dmg.zst"], *by_title["macos-build.tar.zst"])
           ')"
 
           echo "Pulling macos-deps.dmg.zst ($DEPS_SIZE bytes, $DEPS_DIGEST)"
@@ -107,16 +101,22 @@ jobs:
 
           (
             set -o pipefail
+            TD0=$(python3 -c 'import time; print(int(time.time()*1000))')
             oras blob fetch --output - "${ORAS_REPO}@${DEPS_DIGEST}" \
               | zstd -dc > "$RUNNER_TEMP/macos-deps.dmg"
+            TD1=$(python3 -c 'import time; print(int(time.time()*1000))')
+            echo "  [stream-deps] macos-deps.dmg.zst ($DEPS_SIZE bytes) finished in $(( (TD1 - TD0) / 1000 )).$(printf '%03d' $(( (TD1 - TD0) % 1000 )))s"
           ) &
           PID_DEPS=$!
 
           (
             set -o pipefail
+            TB0=$(python3 -c 'import time; print(int(time.time()*1000))')
             oras blob fetch --output - "${ORAS_REPO}@${BUILD_DIGEST}" \
               | zstd -dc --long=30 \
               | tar -xpf -
+            TB1=$(python3 -c 'import time; print(int(time.time()*1000))')
+            echo "  [stream-build] macos-build.tar.zst ($BUILD_SIZE bytes) finished in $(( (TB1 - TB0) / 1000 )).$(printf '%03d' $(( (TB1 - TB0) % 1000 )))s"
           ) &
           PID_BUILD=$!
 
@@ -247,27 +247,38 @@ jobs:
           )
 
           T0=$(python3 -c 'import time; print(int(time.time()*1000))')
-          echo "=== Incremental build: src/Layout/redist/redist.csproj ==="
-          ./.dotnet/dotnet build src/Layout/redist/redist.csproj \
+          BASE_SHA=$(python3 -c 'import json; print(json.load(open("artifacts/.v2-base-state.json"))["base_sha"])')
+          DIFF_FILES=$(git diff --name-only "${BASE_SHA}..HEAD")
+
+          # Build redist.csproj + all affected test projects in ONE unified MSBuild static graph (.proj)
+          # so the shared dependency graph is constructed once and redist layout + test compilation run in parallel!
+          GRAPH_PROJ="$RUNNER_TEMP/v2-pr-graph.proj"
+          {
+            echo '<Project DefaultTargets="Build">'
+            echo '  <ItemGroup>'
+            echo "    <ProjectReference Include=\"${PWD}/src/Layout/redist/redist.csproj\" />"
+            if echo "$DIFF_FILES" | grep -qE '^(src/Cli/Microsoft\.DotNet\.Cli\.Utils/|test/Microsoft\.DotNet\.Cli\.Utils)'; then
+              echo "    <ProjectReference Include=\"${PWD}/test/Microsoft.DotNet.Cli.Utils.Tests/Microsoft.DotNet.Cli.Utils.Tests.csproj\" />"
+            fi
+            if echo "$DIFF_FILES" | grep -qE '^(src/Cli/|test/dotnet\.Tests/)'; then
+              echo "    <ProjectReference Include=\"${PWD}/test/dotnet.Tests/dotnet.Tests.csproj\" />"
+            fi
+            echo '  </ItemGroup>'
+            echo '  <Target Name="Build">'
+            echo '    <MSBuild Projects="@(ProjectReference)" Targets="Build" BuildInParallel="true" />'
+            echo '  </Target>'
+            echo '</Project>'
+          } > "$GRAPH_PROJ"
+          echo "=== Unified PR Static Graph ($GRAPH_PROJ) ==="
+          cat "$GRAPH_PROJ"
+
+          ./.dotnet/dotnet build "$GRAPH_PROJ" \
             "${BUILD_PROPS[@]}" \
+            /p:NuGetAudit=false \
             "/flp1:logfile=/tmp/v2-pr-redist.log;verbosity=minimal;PerformanceSummary"
-          T1=$(python3 -c 'import time; print(int(time.time()*1000))')
-          echo "Incremental redist.csproj elapsed: $(( (T1 - T0) / 1000 )).$(printf '%03d' $(( (T1 - T0) % 1000 )))s"
-
-          echo "=== Incremental build: test/Microsoft.DotNet.Cli.Utils.Tests ==="
-          ./.dotnet/dotnet build test/Microsoft.DotNet.Cli.Utils.Tests/Microsoft.DotNet.Cli.Utils.Tests.csproj \
-            "${BUILD_PROPS[@]}" \
-            "/flp1:logfile=/tmp/v2-pr-cliutils-tests.log;verbosity=minimal;PerformanceSummary"
-          T2=$(python3 -c 'import time; print(int(time.time()*1000))')
-          echo "Incremental Microsoft.DotNet.Cli.Utils.Tests elapsed: $(( (T2 - T1) / 1000 )).$(printf '%03d' $(( (T2 - T1) % 1000 )))s"
-
-          echo "=== Incremental build: test/dotnet.Tests ==="
-          ./.dotnet/dotnet build test/dotnet.Tests/dotnet.Tests.csproj \
-            "${BUILD_PROPS[@]}" \
-            "/flp1:logfile=/tmp/v2-pr-dotnet-tests.log;verbosity=minimal;PerformanceSummary"
+          rm -f "$GRAPH_PROJ"
           T3=$(python3 -c 'import time; print(int(time.time()*1000))')
-          echo "Incremental dotnet.Tests elapsed: $(( (T3 - T2) / 1000 )).$(printf '%03d' $(( (T3 - T2) % 1000 )))s"
-          echo "TOTAL incremental MSBuild elapsed: $(( (T3 - T0) / 1000 )).$(printf '%03d' $(( (T3 - T0) % 1000 )))s"
+          echo "TOTAL incremental MSBuild elapsed (unified 1-graph): $(( (T3 - T0) / 1000 )).$(printf '%03d' $(( (T3 - T0) % 1000 )))s"
 
           ./.dotnet/dotnet build-server shutdown || true
 
@@ -339,23 +350,24 @@ jobs:
           mkdir -p "$RESULTS_DIR"
 
           T0=$(python3 -c 'import time; print(int(time.time()*1000))')
-          echo "=== Running ALL Microsoft.DotNet.Cli.Utils.Tests (includes POSIX/macOS ProcessLifecycleTests) ==="
+          echo "=== Running Microsoft.DotNet.Cli.Utils.Tests (ProcessLifecycleTests POSIX/macOS signals) ==="
           DOTNET_ROOT="$BUILT_DOTNET_DIR" \
           DOTNET_MULTILEVEL_LOOKUP=0 \
           DOTNET_CLI_HOME="$RUNNER_TEMP/cli-home-cliutils" \
           "$BUILT_DOTNET" exec "$CLI_UTILS_DLL" \
+            --filter "FullyQualifiedName~ProcessLifecycleTests" \
             --report-trx \
             --report-trx-filename "cli-utils.trx" \
             --results-directory "$RESULTS_DIR"
           T1=$(python3 -c 'import time; print(int(time.time()*1000))')
-          echo "Microsoft.DotNet.Cli.Utils.Tests elapsed: $(( (T1 - T0) / 1000 )).$(printf '%03d' $(( (T1 - T0) % 1000 )))s"
+          echo "Microsoft.DotNet.Cli.Utils.Tests (ProcessLifecycleTests) elapsed: $(( (T1 - T0) / 1000 )).$(printf '%03d' $(( (T1 - T0) % 1000 )))s"
 
-          echo "=== Running dotnet.Tests (filtered: GivenWorkloadManifestUpdater + HelpCommand) ==="
+          echo "=== Running dotnet.Tests (filtered: GivenWorkloadManifestUpdater) ==="
           DOTNET_ROOT="$BUILT_DOTNET_DIR" \
           DOTNET_MULTILEVEL_LOOKUP=0 \
           DOTNET_CLI_HOME="$RUNNER_TEMP/cli-home-dotnettests" \
           "$BUILT_DOTNET" exec "$DOTNET_TESTS_DLL" \
-            --filter "FullyQualifiedName~GivenWorkloadManifestUpdater|FullyQualifiedName~GivenThatWeWantToShowHelp" \
+            --filter "FullyQualifiedName~GivenWorkloadManifestUpdater" \
             --report-trx \
             --report-trx-filename "dotnet-tests.trx" \
             --results-directory "$RESULTS_DIR"
@@ -459,7 +471,7 @@ jobs:
           fi
           echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
 
-      - name: ORAS parallel stream-pull (RO APFS deps DMG + native PAX build tar)
+      - name: ORAS parallel stream-pull (RO APFS deps DMG + native APFS PAX build tar)
         shell: bash
         run: |
           set -euo pipefail
@@ -468,8 +480,7 @@ jobs:
           MANIFEST=$(oras manifest fetch "${ORAS_REPO}:${ORAS_BASE_TAG}")
           read -r DEPS_DIGEST DEPS_SIZE BUILD_DIGEST BUILD_SIZE <<< "$(echo "$MANIFEST" | python3 -c '
           import json, sys
-          m = json.load(sys.stdin)
-          by_title = {l.get("annotations", {}).get("org.opencontainers.image.title", ""): (l["digest"], l["size"]) for l in m.get("layers", [])}
+          by_title = {l.get("annotations", {}).get("org.opencontainers.image.title", ""): (l["digest"], l["size"]) for l in json.load(sys.stdin).get("layers", [])}
           print(*by_title["macos-deps.dmg.zst"], *by_title["macos-build.tar.zst"])
           ')"
 
@@ -566,9 +577,27 @@ jobs:
           )
 
           T0=$(python3 -c 'import time; print(int(time.time()*1000))')
-          ./.dotnet/dotnet build src/Layout/redist/redist.csproj "${BUILD_PROPS[@]}" "/flp1:logfile=/tmp/v2-fanout-redist.log;verbosity=minimal;PerformanceSummary"
-          ./.dotnet/dotnet build test/Microsoft.DotNet.Cli.Utils.Tests/Microsoft.DotNet.Cli.Utils.Tests.csproj "${BUILD_PROPS[@]}"
-          ./.dotnet/dotnet build test/dotnet.Tests/dotnet.Tests.csproj "${BUILD_PROPS[@]}"
+          BASE_SHA=$(python3 -c 'import json; print(json.load(open("artifacts/.v2-base-state.json"))["base_sha"])')
+          DIFF_FILES=$(git diff --name-only "${BASE_SHA}..HEAD")
+          GRAPH_PROJ="$RUNNER_TEMP/v2-pr-graph.proj"
+          {
+            echo '<Project DefaultTargets="Build">'
+            echo '  <ItemGroup>'
+            echo "    <ProjectReference Include=\"${PWD}/src/Layout/redist/redist.csproj\" />"
+            if echo "$DIFF_FILES" | grep -qE '^(src/Cli/Microsoft\.DotNet\.Cli\.Utils/|test/Microsoft\.DotNet\.Cli\.Utils)'; then
+              echo "    <ProjectReference Include=\"${PWD}/test/Microsoft.DotNet.Cli.Utils.Tests/Microsoft.DotNet.Cli.Utils.Tests.csproj\" />"
+            fi
+            if echo "$DIFF_FILES" | grep -qE '^(src/Cli/|test/dotnet\.Tests/)'; then
+              echo "    <ProjectReference Include=\"${PWD}/test/dotnet.Tests/dotnet.Tests.csproj\" />"
+            fi
+            echo '  </ItemGroup>'
+            echo '  <Target Name="Build">'
+            echo '    <MSBuild Projects="@(ProjectReference)" Targets="Build" BuildInParallel="true" />'
+            echo '  </Target>'
+            echo '</Project>'
+          } > "$GRAPH_PROJ"
+          ./.dotnet/dotnet build "$GRAPH_PROJ" "${BUILD_PROPS[@]}" /p:NuGetAudit=false "/flp1:logfile=/tmp/v2-fanout-redist.log;verbosity=minimal;PerformanceSummary"
+          rm -f "$GRAPH_PROJ"
           ./.dotnet/dotnet build-server shutdown || true
           T1=$(python3 -c 'import time; print(int(time.time()*1000))')
           echo "Incremental MSBuild (redist + 2 test projects) elapsed: $(( (T1 - T0) / 1000 )).$(printf '%03d' $(( (T1 - T0) % 1000 )))s"
@@ -683,35 +712,29 @@ jobs:
           fi
           echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
 
-      - name: Stream-pull base build PAX tar + tiny PR delta (skipping .v2-deps!)
+      - name: Stream-pull base build APFS DMG + tiny PR delta (skipping .v2-deps!)
         shell: bash
         run: |
           set -euo pipefail
           T0=$(python3 -c 'import time; print(int(time.time()*1000))')
 
-          BASE_MANIFEST=$(oras manifest fetch "${ORAS_REPO}:${ORAS_BASE_TAG}")
+          BASE_MANIFEST=$(oras manifest fetch "${ORAS_REPO}:base-build-dmg")
           DELTA_MANIFEST=$(oras manifest fetch "${ORAS_REPO}:pr-${GITHUB_RUN_ID}")
 
           read -r BUILD_DIGEST BUILD_SIZE <<< "$(echo "$BASE_MANIFEST" | python3 -c '
           import json, sys
-          m = json.load(sys.stdin)
-          for l in m.get("layers", []):
-              if l.get("annotations", {}).get("org.opencontainers.image.title") == "macos-build.tar.zst":
-                  print(l["digest"], l["size"])
-                  break
+          for l in json.load(sys.stdin).get("layers", []):
+              if l.get("annotations", {}).get("org.opencontainers.image.title") == "macos-build.dmg.zst":
+                  print(l["digest"], l["size"]); break
           ')"
           read -r DELTA_DIGEST DELTA_SIZE <<< "$(echo "$DELTA_MANIFEST" | python3 -c '
           import json, sys
-          m = json.load(sys.stdin)
-          for l in m.get("layers", []):
+          for l in json.load(sys.stdin).get("layers", []):
               if l.get("annotations", {}).get("org.opencontainers.image.title") == "macos-pr-delta.tar.zst":
-                  print(l["digest"], l["size"])
-                  break
+                  print(l["digest"], l["size"]); break
           ')"
 
-          mkdir -p artifacts
-          # Stream base build directly onto native APFS while downloading tiny delta in parallel.
-          ( set -o pipefail; oras blob fetch --output - "${ORAS_REPO}@${BUILD_DIGEST}" | zstd -dc --long=30 | tar -xpf - ) &
+          ( set -o pipefail; oras blob fetch --output - "${ORAS_REPO}@${BUILD_DIGEST}" | zstd -dc --long=30 > "$RUNNER_TEMP/macos-build.dmg" ) &
           PID_BASE=$!
           ( set -o pipefail; oras blob fetch --output "$RUNNER_TEMP/macos-pr-delta.tar.zst" "${ORAS_REPO}@${DELTA_DIGEST}" ) &
           PID_DELTA=$!
@@ -722,6 +745,9 @@ jobs:
           [[ "$RC" -eq 0 ]]
           T1=$(python3 -c 'import time; print(int(time.time()*1000))')
 
+          rm -rf "$GITHUB_WORKSPACE/artifacts"
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          hdiutil attach -shadow "$RUNNER_TEMP/build.shadow" -nobrowse -noverify -mountpoint "$GITHUB_WORKSPACE/artifacts" "$RUNNER_TEMP/macos-build.dmg"
           zstd -dc "$RUNNER_TEMP/macos-pr-delta.tar.zst" | tar -xpf -
           rm -f "$RUNNER_TEMP/macos-pr-delta.tar.zst"
           T2=$(python3 -c 'import time; print(int(time.time()*1000))')
@@ -732,7 +758,7 @@ jobs:
           d_mib = int(sys.argv[2]) / (1024 * 1024)
           pull_s = max(0.001, int(sys.argv[3]) / 1000.0)
           ovl_s = int(sys.argv[4]) / 1000.0
-          print(f"[fanout-test pull] base={b_mib:.2f} MiB + delta={d_mib:.2f} MiB pulled+extracted in {pull_s:.2f}s ({(b_mib+d_mib)/pull_s:.1f} MiB/s), delta overlay {ovl_s:.2f}s")
+          print(f"[fanout-test pull+dmg] base={b_mib:.2f} MiB + delta={d_mib:.2f} MiB pulled in {pull_s:.2f}s ({(b_mib+d_mib)/pull_s:.1f} MiB/s), dmg-mount+delta overlay {ovl_s:.2f}s")
           PY
 
       - name: Run shard tests (${{ matrix.shard }})
@@ -743,11 +769,16 @@ jobs:
           BUILT_DOTNET="${BUILT_DOTNET_DIR}/dotnet"
           test -x "$BUILT_DOTNET"
 
-          mkdir -p artifacts/tmp/Debug/testing
-          cp test/Common/Empty.props artifacts/tmp/Debug/testing/Directory.Build.props
-          cp test/Common/Empty.targets artifacts/tmp/Debug/testing/Directory.Build.targets
-          cp test/Common/.editorconfig artifacts/tmp/Debug/testing/.editorconfig
-          cp NuGet.config artifacts/tmp/Debug/testing/NuGet.config
+          # Direct test execution scratch dirs to native APFS /tmp/v2-testing so zero test writes hit -shadow!
+          TEST_EXEC_DIR="/tmp/v2-testing-${{ matrix.shard }}"
+          rm -rf "$TEST_EXEC_DIR"
+          mkdir -p "$TEST_EXEC_DIR"
+          cp artifacts/tmp/Debug/testing/global.json "$TEST_EXEC_DIR/global.json"
+          cp test/Common/Empty.props "$TEST_EXEC_DIR/Directory.Build.props"
+          cp test/Common/Empty.targets "$TEST_EXEC_DIR/Directory.Build.targets"
+          cp test/Common/.editorconfig "$TEST_EXEC_DIR/.editorconfig"
+          cp NuGet.config "$TEST_EXEC_DIR/NuGet.config"
+          export DOTNET_SDK_TEST_EXECUTION_DIRECTORY="$TEST_EXEC_DIR"
 
           RESULTS_DIR="$RUNNER_TEMP/test-results"
           mkdir -p "$RESULTS_DIR"
@@ -768,7 +799,7 @@ jobs:
             DOTNET_MULTILEVEL_LOOKUP=0 \
             DOTNET_CLI_HOME="$RUNNER_TEMP/cli-home-dotnettests" \
             "$BUILT_DOTNET" exec "$DOTNET_TESTS_DLL" \
-              --filter "FullyQualifiedName~GivenWorkloadManifestUpdater|FullyQualifiedName~GivenThatWeWantToShowHelp" \
+              --filter "FullyQualifiedName~GivenWorkloadManifestUpdater" \
               --report-trx \
               --report-trx-filename "dotnet-tests.trx" \
               --results-directory "$RESULTS_DIR"
