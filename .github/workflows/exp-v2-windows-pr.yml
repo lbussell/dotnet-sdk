@@ -1,0 +1,745 @@
+name: "Exp v2: Windows ORAS PR Validation (Core + FullFx)"
+
+on:
+  push:
+    branches:
+      - 'exp/gha-v2-windows-oras'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  DOTNET_CLI_TELEMETRY_SESSIONID: gha-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+  DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: '0'
+  DOTNET_SYSTEM_NET_SECURITY_NOREVOCATIONCHECKBYDEFAULT: 'true'
+  DOTNET_INSTALL_TEST_RUNTIMES: 'false'
+  V2_SOURCE_REVISION_ID: '0000000000000000000000000000000000000000'
+  ORAS_REPO: ghcr.io/lbussell/dotnet-sdk-v2-win
+  ORAS_VERSION: '1.2.2'
+
+jobs:
+  win-build:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[pr]')
+    name: Windows Build (ORAS + Mtime Incremental)
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 15
+    env:
+      NUGET_PACKAGES: ${{ github.workspace }}\.packages
+      DOTNET_ROOT: ${{ github.workspace }}\.dotnet
+      DOTNET_INSTALL_DIR: ${{ github.workspace }}\.dotnet
+      DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR: ${{ github.workspace }}\.dotnet
+    steps:
+      - name: Configure git longpaths & verify Defender
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          git config --global core.longpaths true
+          $mp = Get-MpComputerStatus
+          Write-Host "ImageOS=$env:ImageOS ImageVersion=$env:ImageVersion DefenderRTP=$($mp.RealTimeProtectionEnabled)"
+          if ($mp.RealTimeProtectionEnabled) {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP, 'D:\a'
+            Set-MpPreference -DisableRealtimeMonitoring $true
+          }
+          $sw.Stop()
+          Write-Host ("Setup took {0:N2}s" -f $sw.Elapsed.TotalSeconds)
+
+      - name: Checkout PR branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 25
+          persist-credentials: false
+
+      - name: Install ORAS & stream-restore deps + build from ghcr.io in parallel
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $swInstall = [Diagnostics.Stopwatch]::StartNew()
+          $orasDir = Join-Path $env:RUNNER_TEMP "oras-bin"
+          New-Item -ItemType Directory -Force -Path $orasDir | Out-Null
+          $orasZip = Join-Path $env:RUNNER_TEMP "oras.zip"
+          Invoke-WebRequest -Uri "https://github.com/oras-project/oras/releases/download/v$env:ORAS_VERSION/oras_$($env:ORAS_VERSION)_windows_amd64.zip" -OutFile $orasZip -UseBasicParsing
+          Expand-Archive -Path $orasZip -DestinationPath $orasDir -Force
+          $orasExe = Join-Path $orasDir "oras.exe"
+          $env:GH_TOKEN | & $orasExe login ghcr.io -u $env:GITHUB_ACTOR --password-stdin
+          if ($LASTEXITCODE -ne 0) { throw "oras login failed" }
+          $swInstall.Stop()
+          Write-Host ("ORAS install + login: {0:N2}s" -f $swInstall.Elapsed.TotalSeconds)
+
+          # Stream-extract all layers of :deps and :build in parallel (network -> zstd -> tar, zero disk staging!)
+          New-Item -ItemType Directory -Force -Path "artifacts\bin" | Out-Null
+          @'
+          import concurrent.futures, json, os, subprocess, sys, time
+
+          oras_exe, repo, workspace = sys.argv[1], sys.argv[2], sys.argv[3]
+          tags = sys.argv[4:]
+
+          t_all = time.perf_counter()
+          layers = []
+          for tag in tags:
+              raw = subprocess.check_output([oras_exe, "manifest", "fetch", f"{repo}:{tag}"])
+              manifest = json.loads(raw)
+              for l in manifest.get("layers", []):
+                  title = l.get("annotations", {}).get("org.opencontainers.image.title", l["digest"][:16])
+                  layers.append((tag, title, l["digest"], l.get("size", 0)))
+
+          total_bytes = sum(x[3] for x in layers)
+          print(f"Streaming {len(layers)} OCI layers ({total_bytes/1024/1024:.1f} MB compressed) from {repo} in parallel...")
+
+          def stream_layer(item):
+              tag, title, digest, size = item
+              t0 = time.perf_counter()
+              p_oras = subprocess.Popen(
+                  [oras_exe, "blob", "fetch", f"{repo}@{digest}", "--output", "-"],
+                  stdout=subprocess.PIPE, stderr=subprocess.PIPE
+              )
+              p_zstd = subprocess.Popen(
+                  ["zstd", "-dc", "--long=29"],
+                  stdin=p_oras.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+              )
+              p_tar = subprocess.Popen(
+                  ["tar", "-C", workspace, "-xf", "-"],
+                  stdin=p_zstd.stdout, stderr=subprocess.PIPE
+              )
+              p_oras.stdout.close()
+              p_zstd.stdout.close()
+              _, tar_err = p_tar.communicate()
+              _, zstd_err = p_zstd.communicate()
+              _, oras_err = p_oras.communicate()
+              dt = time.perf_counter() - t0
+              if p_oras.returncode != 0 or p_zstd.returncode != 0 or p_tar.returncode != 0:
+                  raise RuntimeError(
+                      f"Layer {title} failed: oras={p_oras.returncode} ({oras_err.decode(errors='replace')}), "
+                      f"zstd={p_zstd.returncode} ({zstd_err.decode(errors='replace')}), "
+                      f"tar={p_tar.returncode} ({tar_err.decode(errors='replace')})"
+                  )
+              mb = size / 1024 / 1024
+              print(f"  [{tag}] {title:<24}: {mb:7.1f} MB streamed+extracted in {dt:5.2f}s ({mb/max(dt,0.01):5.1f} MB/s)")
+              return mb, dt
+
+          with concurrent.futures.ThreadPoolExecutor(max_workers=len(layers)) as ex:
+              futs = [ex.submit(stream_layer, l) for l in layers]
+              for f in concurrent.futures.as_completed(futs):
+                  f.result()
+
+          dt_all = time.perf_counter() - t_all
+          tot_mb = total_bytes / 1024 / 1024
+          print(f"TOTAL parallel ORAS stream+extract: {tot_mb:.1f} MB in {dt_all:.2f}s (effective {tot_mb/max(dt_all,0.01):.1f} MB/s)")
+          '@ | python - $orasExe $env:ORAS_REPO $env:GITHUB_WORKSPACE deps build
+          if ($LASTEXITCODE -ne 0) { throw "ORAS stream-restore failed ($LASTEXITCODE)" }
+
+      - name: Restore untouched git mtimes against base_epoch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import json, os, subprocess, time
+
+          t0 = time.perf_counter()
+          with open("artifacts/.v2-base-state.json", "r", encoding="utf-8") as f:
+              state = json.load(f)
+          base_sha = state["base_sha"]
+          base_epoch = int(state["base_epoch"])
+
+          for s in state.get("sample_outputs", []):
+              p = s["path"]
+              if os.path.exists(p):
+                  actual = os.stat(p).st_mtime_ns
+                  print(f"[mtime-check] {p}: saved={s['mtime_ns']} restored={actual} exact={actual == s['mtime_ns']}")
+
+          rc = subprocess.run(["git", "cat-file", "-e", f"{base_sha}^{{commit}}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+          if rc != 0:
+              subprocess.check_call(["git", "fetch", "--no-tags", "--depth=50", "origin", base_sha])
+
+          diff_raw = subprocess.check_output(["git", "diff", "--name-only", "-z", "--diff-filter=ACMRT", f"{base_sha}..HEAD"])
+          changed = {p.decode("utf-8", errors="surrogateescape") for p in diff_raw.split(b"\0") if p}
+          del_raw = subprocess.check_output(["git", "diff", "--name-only", "-z", "--diff-filter=D", f"{base_sha}..HEAD"])
+          deleted = [p.decode("utf-8", errors="surrogateescape") for p in del_raw.split(b"\0") if p]
+
+          all_raw = subprocess.check_output(["git", "ls-files", "-z"])
+          all_files = [p.decode("utf-8", errors="surrogateescape") for p in all_raw.split(b"\0") if p]
+
+          reset_count = 0
+          kept = []
+          now_ts = time.time()
+          for rel in all_files:
+              if not os.path.exists(rel) or os.path.islink(rel):
+                  continue
+              if rel in changed:
+                  os.utime(rel, (now_ts, now_ts))
+                  kept.append(rel)
+              else:
+                  os.utime(rel, (base_epoch, base_epoch))
+                  reset_count += 1
+
+          head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip()
+          dt_ms = (time.perf_counter() - t0) * 1000
+          print(f"[mtime] {base_sha[:10]} -> {head_sha[:10]}: reset {reset_count} untouched files to {base_epoch}; kept {len(kept)} changed ({len(deleted)} deleted) in {dt_ms:.0f} ms")
+          for c in sorted(kept):
+              print(f"  changed: {c}")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "mtime restore failed ($LASTEXITCODE)" }
+
+      - name: Incremental MSBuild (redist + FullFx resolver + 5 test projects, analyzers ON)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$env:GITHUB_WORKSPACE\.dotnet;$env:PATH"
+          $repoRootProp = "$env:GITHUB_WORKSPACE\"
+          $redistLog = Join-Path $env:RUNNER_TEMP "v2-redist-inc.log"
+          $testsLog = Join-Path $env:RUNNER_TEMP "v2-tests-inc.log"
+
+          $sw1 = [Diagnostics.Stopwatch]::StartNew()
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" build "src\Layout\redist\redist.csproj" `
+            --no-restore `
+            -c Debug `
+            /graph /m /nr:false /nologo /tl:off /v:minimal `
+            "/clp:Summary;PerformanceSummary" `
+            "/flp1:logfile=$redistLog;verbosity=minimal;PerformanceSummary" `
+            /warnaserror `
+            "/warnnotaserror:NU1901;NU1902;NU1903;NU1904" `
+            "/p:AdditionalWarningsNotAsErrors=NU1901%3BNU1902%3BNU1903%3BNU1904" `
+            /p:SkipUsingCrossgen=true `
+            /p:SkipBuildingInstallers=true `
+            /p:SkipBuildingArchives=true `
+            /p:_ShouldPublishDotnetAot=false `
+            /p:EnableSourceControlManagerQueries=false `
+            /p:EnableSourceLink=false `
+            /p:SourceRevisionId=$env:V2_SOURCE_REVISION_ID `
+            /p:ContinuousIntegrationBuild=false `
+            /p:TreatWarningsAsErrors=true `
+            "/p:RepoRoot=$repoRootProp"
+          if ($LASTEXITCODE -ne 0) { throw "Incremental redist build failed ($LASTEXITCODE)" }
+          $sw1.Stop()
+          Write-Host ("Incremental redist.csproj elapsed: {0:N2}s" -f $sw1.Elapsed.TotalSeconds)
+
+          $sw2 = [Diagnostics.Stopwatch]::StartNew()
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" build "artifacts\tmp\v2-tests.proj" `
+            --no-restore -c Debug /graph /m /nr:false /nologo /tl:off /v:minimal `
+            "/clp:Summary;PerformanceSummary" `
+            "/flp1:logfile=$testsLog;verbosity=minimal;PerformanceSummary" `
+            /p:EnableSourceControlManagerQueries=false `
+            /p:EnableSourceLink=false `
+            /p:SourceRevisionId=$env:V2_SOURCE_REVISION_ID `
+            /p:ContinuousIntegrationBuild=false `
+            /p:TreatWarningsAsErrors=true `
+            "/p:RepoRoot=$repoRootProp"
+          if ($LASTEXITCODE -ne 0) { throw "Incremental test projects build failed ($LASTEXITCODE)" }
+          $sw2.Stop()
+          Write-Host ("Incremental FullFx resolver + 5 test projects elapsed: {0:N2}s" -f $sw2.Elapsed.TotalSeconds)
+          Write-Host ("TOTAL incremental MSBuild elapsed: {0:N2}s" -f ($sw1.Elapsed.TotalSeconds + $sw2.Elapsed.TotalSeconds))
+
+          # Print Csc invocations from Task Performance Summary
+          foreach ($lf in @(@("redist", $redistLog), @("tests", $testsLog))) {
+            Write-Host "=== Csc Task Summary ($($lf[0])) ==="
+            Select-String -Path $lf[1] -Pattern '\s+Csc\s+\d+\s+calls' | ForEach-Object { Write-Host $_.Line }
+          }
+
+      - name: Compute & pack pr-delta-win.tar.zst against base manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $deltaPath = Join-Path $env:RUNNER_TEMP "pr-delta-win.tar.zst"
+          $listPath = Join-Path $env:RUNNER_TEMP "pr-delta-files.txt"
+          @'
+          import json, os, sys, time
+
+          t0 = time.perf_counter()
+          list_path = sys.argv[1]
+          with open("artifacts/.v2-base-manifest.json", "r", encoding="utf-8") as f:
+              base = json.load(f)
+
+          changed = []
+          changed_bytes = 0
+          for r, dirs, files in os.walk("artifacts/bin"):
+              rel_r = r.replace("\\", "/")
+              if rel_r == "artifacts/bin/redist/Debug/dotnet-installer" or rel_r.startswith("artifacts/bin/redist/Debug/dotnet-installer/"):
+                  dirs[:] = []
+                  continue
+              if rel_r == "artifacts/bin/redist/Debug/12.0.100-dev" or rel_r.startswith("artifacts/bin/redist/Debug/12.0.100-dev/"):
+                  dirs[:] = []
+                  continue
+              for fn in files:
+                  fp = os.path.join(r, fn)
+                  rel = fp.replace("\\", "/")
+                  st = os.stat(fp)
+                  prev = base.get(rel)
+                  if prev is None or prev[0] != st.st_size or prev[1] != st.st_mtime_ns:
+                      changed.append(rel)
+                      changed_bytes += st.st_size
+
+          gj = "artifacts/tmp/Debug/testing/global.json"
+          if os.path.exists(gj):
+              st = os.stat(gj)
+              prev = base.get(gj)
+              if prev is None or prev[0] != st.st_size or prev[1] != st.st_mtime_ns:
+                  changed.append(gj)
+                  changed_bytes += st.st_size
+
+          with open(list_path, "w", encoding="utf-8") as f:
+              for rel in sorted(changed):
+                  f.write(rel + "\n")
+
+          dt = time.perf_counter() - t0
+          print(f"Delta scan: {len(changed)} changed/new files ({changed_bytes/1024/1024:.2f} MB uncompressed) in {dt:.2f}s")
+          for rel in sorted(changed)[:25]:
+              print(f"  delta: {rel}")
+          if len(changed) > 25:
+              print(f"  ... and {len(changed) - 25} more")
+          '@ | python - $listPath
+          if ($LASTEXITCODE -ne 0) { throw "delta scan failed" }
+
+          $swPack = [Diagnostics.Stopwatch]::StartNew()
+          if ((Get-Item $listPath).Length -gt 0) {
+            cmd /c "tar --format=pax -cf - -C `"$env:GITHUB_WORKSPACE`" -T `"$listPath`" | zstd -T0 -3 -q -o `"$deltaPath`""
+          } else {
+            # Empty tar if zero binary outputs changed
+            $emptyDir = Join-Path $env:RUNNER_TEMP "empty-delta"
+            New-Item -ItemType Directory -Force -Path $emptyDir | Out-Null
+            cmd /c "tar --format=pax -cf - -C `"$emptyDir`" . | zstd -T0 -3 -q -o `"$deltaPath`""
+          }
+          if ($LASTEXITCODE -ne 0) { throw "delta pack failed ($LASTEXITCODE)" }
+          $swPack.Stop()
+          $szMB = [math]::Round((Get-Item $deltaPath).Length / 1MB, 2)
+          Write-Host ("Packed pr-delta-win.tar.zst: {0:N2} MB in {1:N2}s" -f $szMB, $swPack.Elapsed.TotalSeconds)
+
+      - name: Upload pr-delta-win.tar.zst artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-delta-win
+          path: ${{ runner.temp }}\pr-delta-win.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  win-test-core:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[pr]')
+    needs: win-build
+    name: Windows Tests (.NETCoreApp Fan-Out)
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 15
+    steps:
+      - name: Configure git longpaths & verify Defender
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.longpaths true
+          $mp = Get-MpComputerStatus
+          if ($mp.RealTimeProtectionEnabled) {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP, 'D:\a'
+            Set-MpPreference -DisableRealtimeMonitoring $true
+          }
+
+      - name: Checkout PR branch (shallow)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download pr-delta-win artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pr-delta-win
+          path: ${{ runner.temp }}\pr-delta
+
+      - name: Stream-restore test-base from ghcr.io & overlay pr-delta-win
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $orasDir = Join-Path $env:RUNNER_TEMP "oras-bin"
+          New-Item -ItemType Directory -Force -Path $orasDir | Out-Null
+          $orasZip = Join-Path $env:RUNNER_TEMP "oras.zip"
+          Invoke-WebRequest -Uri "https://github.com/oras-project/oras/releases/download/v$env:ORAS_VERSION/oras_$($env:ORAS_VERSION)_windows_amd64.zip" -OutFile $orasZip -UseBasicParsing
+          Expand-Archive -Path $orasZip -DestinationPath $orasDir -Force
+          $orasExe = Join-Path $orasDir "oras.exe"
+          $env:GH_TOKEN | & $orasExe login ghcr.io -u $env:GITHUB_ACTOR --password-stdin
+          if ($LASTEXITCODE -ne 0) { throw "oras login failed" }
+
+          New-Item -ItemType Directory -Force -Path "artifacts\bin\redist\Debug" | Out-Null
+          @'
+          import concurrent.futures, json, subprocess, sys, time
+          oras_exe, repo, workspace, tag = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+          t_all = time.perf_counter()
+          manifest = json.loads(subprocess.check_output([oras_exe, "manifest", "fetch", f"{repo}:{tag}"]))
+          layers = [(l.get("annotations", {}).get("org.opencontainers.image.title", l["digest"][:16]), l["digest"], l.get("size", 0)) for l in manifest.get("layers", [])]
+          def stream_layer(item):
+              title, digest, size = item
+              t0 = time.perf_counter()
+              p_oras = subprocess.Popen([oras_exe, "blob", "fetch", f"{repo}@{digest}", "--output", "-"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              p_zstd = subprocess.Popen(["zstd", "-dc", "--long=29"], stdin=p_oras.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              p_tar = subprocess.Popen(["tar", "-C", workspace, "-xf", "-"], stdin=p_zstd.stdout, stderr=subprocess.PIPE)
+              p_oras.stdout.close(); p_zstd.stdout.close()
+              _, tar_err = p_tar.communicate(); _, zstd_err = p_zstd.communicate(); _, oras_err = p_oras.communicate()
+              dt = time.perf_counter() - t0
+              if p_oras.returncode or p_zstd.returncode or p_tar.returncode:
+                  raise RuntimeError(f"{title} failed: oras={p_oras.returncode} zstd={p_zstd.returncode} tar={p_tar.returncode} {oras_err} {zstd_err} {tar_err}")
+              mb = size / 1024 / 1024
+              print(f"  [test-base] {title:<24}: {mb:7.1f} MB in {dt:5.2f}s ({mb/max(dt,0.01):5.1f} MB/s)")
+          with concurrent.futures.ThreadPoolExecutor(max_workers=len(layers)) as ex:
+              for f in concurrent.futures.as_completed([ex.submit(stream_layer, l) for l in layers]):
+                  f.result()
+          tot_mb = sum(x[2] for x in layers) / 1024 / 1024
+          dt_all = time.perf_counter() - t_all
+          print(f"TOTAL test-base stream+extract: {tot_mb:.1f} MB in {dt_all:.2f}s ({tot_mb/max(dt_all,0.01):.1f} MB/s)")
+          '@ | python - $orasExe $env:ORAS_REPO $env:GITHUB_WORKSPACE test-base
+          if ($LASTEXITCODE -ne 0) { throw "test-base stream failed" }
+
+          # Overlay PR delta on top of test-base
+          $swD = [Diagnostics.Stopwatch]::StartNew()
+          $deltaFile = Join-Path $env:RUNNER_TEMP "pr-delta\pr-delta-win.tar.zst"
+          cmd /c "zstd -dc `"$deltaFile`" | tar -C `"$env:GITHUB_WORKSPACE`" -xf -"
+          if ($LASTEXITCODE -ne 0) { throw "pr-delta overlay failed ($LASTEXITCODE)" }
+          $swD.Stop()
+          $sw.Stop()
+          Write-Host ("Overlay pr-delta-win ({0:N2} MB): {1:N2}s | Total restore+overlay: {2:N2}s" -f ((Get-Item $deltaFile).Length / 1MB), $swD.Elapsed.TotalSeconds, $sw.Elapsed.TotalSeconds)
+
+      - name: Run .NETCoreApp tests (dotnet.Tests + Cli.Utils.Tests)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $resultsDir = Join-Path $env:RUNNER_TEMP "core-trx"
+          New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
+          $dotnetExe = "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe"
+
+          # 1. dotnet.Tests: Workload + Help/Command suites (includes PR #57629's GivenWorkloadManifestUpdater!)
+          $dotnetTestsDll = "$env:GITHUB_WORKSPACE\artifacts\bin\redist\Debug\dotnet.Tests.dll"
+          $sw1 = [Diagnostics.Stopwatch]::StartNew()
+          & $dotnetExe exec $dotnetTestsDll `
+            --filter "FullyQualifiedName~GivenWorkloadManifestUpdater.|FullyQualifiedName~GivenDotnetHelp.|FullyQualifiedName~ParserTests." `
+            --report-trx --report-trx-filename dotnet-tests-core.trx --results-directory $resultsDir
+          if ($LASTEXITCODE -ne 0) { throw "dotnet.Tests failed ($LASTEXITCODE)" }
+          $sw1.Stop()
+          Write-Host ("dotnet.Tests elapsed: {0:N2}s" -f $sw1.Elapsed.TotalSeconds)
+
+          # 2. Full Microsoft.DotNet.Cli.Utils.Tests assembly (includes PR #57522 ProcessLifecycleTests + Windows-only tests!)
+          $cliUtilsDll = (Get-ChildItem -Path "artifacts\bin\Microsoft.DotNet.Cli.Utils.Tests" -Recurse -Filter "Microsoft.DotNet.Cli.Utils.Tests.dll" | Select-Object -First 1).FullName
+          $sw2 = [Diagnostics.Stopwatch]::StartNew()
+          & $dotnetExe exec $cliUtilsDll `
+            --report-trx --report-trx-filename cli-utils-core.trx --results-directory $resultsDir
+          if ($LASTEXITCODE -ne 0) { throw "Cli.Utils.Tests failed ($LASTEXITCODE)" }
+          $sw2.Stop()
+          Write-Host ("Cli.Utils.Tests elapsed: {0:N2}s" -f $sw2.Elapsed.TotalSeconds)
+
+          # Summarize TRX results & explicitly list PR-affected test methods executed
+          @'
+          import glob, os, sys, xml.etree.ElementTree as ET
+          ns = {"t": "http://microsoft.com/schemas/VisualStudio/TeamTest/2010"}
+          for trx in sorted(glob.glob(os.path.join(sys.argv[1], "*.trx"))):
+              root = ET.parse(trx).getroot()
+              c = root.find(".//t:Counters", ns)
+              print(f"[TRX] {os.path.basename(trx)}: total={c.attrib.get('total')} passed={c.attrib.get('passed')} failed={c.attrib.get('failed')} notExecuted={c.attrib.get('notExecuted')}")
+              for r in root.findall(".//t:UnitTestResult", ns):
+                  name = r.attrib.get("testName", "")
+                  if any(k in name for k in ("BacksOffWhenVersionChecksFail", "DoesNotUpdateWhenNoNewerManifest", "ConsoleCtrlC", "ProcessLifecycle")):
+                      print(f"  verified test: {name} -> {r.attrib.get('outcome')} ({r.attrib.get('duration')})")
+          '@ | python - $resultsDir
+
+  win-test-fullfx:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[pr]')
+    needs: win-build
+    name: Windows Tests (FullFramework TestFullMSBuild=true + net472 Fan-Out)
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 15
+    steps:
+      - name: Configure git longpaths & verify Defender
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.longpaths true
+          $mp = Get-MpComputerStatus
+          if ($mp.RealTimeProtectionEnabled) {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP, 'D:\a'
+            Set-MpPreference -DisableRealtimeMonitoring $true
+          }
+
+      - name: Checkout PR branch (shallow)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download pr-delta-win artifact (same single build!)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pr-delta-win
+          path: ${{ runner.temp }}\pr-delta
+
+      - name: Stream-restore test-base from ghcr.io & overlay pr-delta-win
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $orasDir = Join-Path $env:RUNNER_TEMP "oras-bin"
+          New-Item -ItemType Directory -Force -Path $orasDir | Out-Null
+          $orasZip = Join-Path $env:RUNNER_TEMP "oras.zip"
+          Invoke-WebRequest -Uri "https://github.com/oras-project/oras/releases/download/v$env:ORAS_VERSION/oras_$($env:ORAS_VERSION)_windows_amd64.zip" -OutFile $orasZip -UseBasicParsing
+          Expand-Archive -Path $orasZip -DestinationPath $orasDir -Force
+          $orasExe = Join-Path $orasDir "oras.exe"
+          $env:GH_TOKEN | & $orasExe login ghcr.io -u $env:GITHUB_ACTOR --password-stdin
+          if ($LASTEXITCODE -ne 0) { throw "oras login failed" }
+
+          New-Item -ItemType Directory -Force -Path "artifacts\bin\redist\Debug" | Out-Null
+          @'
+          import concurrent.futures, json, subprocess, sys, time
+          oras_exe, repo, workspace, tag = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+          t_all = time.perf_counter()
+          manifest = json.loads(subprocess.check_output([oras_exe, "manifest", "fetch", f"{repo}:{tag}"]))
+          layers = [(l.get("annotations", {}).get("org.opencontainers.image.title", l["digest"][:16]), l["digest"], l.get("size", 0)) for l in manifest.get("layers", [])]
+          def stream_layer(item):
+              title, digest, size = item
+              t0 = time.perf_counter()
+              p_oras = subprocess.Popen([oras_exe, "blob", "fetch", f"{repo}@{digest}", "--output", "-"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              p_zstd = subprocess.Popen(["zstd", "-dc", "--long=29"], stdin=p_oras.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              p_tar = subprocess.Popen(["tar", "-C", workspace, "-xf", "-"], stdin=p_zstd.stdout, stderr=subprocess.PIPE)
+              p_oras.stdout.close(); p_zstd.stdout.close()
+              _, tar_err = p_tar.communicate(); _, zstd_err = p_zstd.communicate(); _, oras_err = p_oras.communicate()
+              dt = time.perf_counter() - t0
+              if p_oras.returncode or p_zstd.returncode or p_tar.returncode:
+                  raise RuntimeError(f"{title} failed: oras={p_oras.returncode} zstd={p_zstd.returncode} tar={p_tar.returncode}")
+              mb = size / 1024 / 1024
+              print(f"  [test-base] {title:<24}: {mb:7.1f} MB in {dt:5.2f}s ({mb/max(dt,0.01):5.1f} MB/s)")
+          with concurrent.futures.ThreadPoolExecutor(max_workers=len(layers)) as ex:
+              for f in concurrent.futures.as_completed([ex.submit(stream_layer, l) for l in layers]):
+                  f.result()
+          tot_mb = sum(x[2] for x in layers) / 1024 / 1024
+          dt_all = time.perf_counter() - t_all
+          print(f"TOTAL test-base stream+extract: {tot_mb:.1f} MB in {dt_all:.2f}s ({tot_mb/max(dt_all,0.01):.1f} MB/s)")
+          '@ | python - $orasExe $env:ORAS_REPO $env:GITHUB_WORKSPACE test-base
+          if ($LASTEXITCODE -ne 0) { throw "test-base stream failed" }
+
+          $swD = [Diagnostics.Stopwatch]::StartNew()
+          $deltaFile = Join-Path $env:RUNNER_TEMP "pr-delta\pr-delta-win.tar.zst"
+          cmd /c "zstd -dc `"$deltaFile`" | tar -C `"$env:GITHUB_WORKSPACE`" -xf -"
+          if ($LASTEXITCODE -ne 0) { throw "pr-delta overlay failed ($LASTEXITCODE)" }
+          $swD.Stop()
+          $sw.Stop()
+          Write-Host ("Overlay pr-delta-win ({0:N2} MB): {1:N2}s | Total restore+overlay: {2:N2}s" -f ((Get-Item $deltaFile).Length / 1MB), $swD.Elapsed.TotalSeconds, $sw.Elapsed.TotalSeconds)
+
+      - name: Run FullFramework tests (net472 native + TestFullMSBuild=true desktop MSBuild)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $resultsDir = Join-Path $env:RUNNER_TEMP "fullfx-trx"
+          New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
+
+          # Configure VS 2026 desktop MSBuild + enable preview SDKs
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsInfo = (& $vswhere -all -prerelease -latest -products * -requires Microsoft.Component.MSBuild -format json | ConvertFrom-Json)[0]
+          $desktopMsbuild = Join-Path $vsInfo.installationPath "MSBuild\Current\Bin\MSBuild.exe"
+          $vsMajor = $vsInfo.installationVersion.Split('.')[0]
+          $vsInstDir = Join-Path $env:USERPROFILE "AppData\Local\Microsoft\VisualStudio\$vsMajor.0_$($vsInfo.instanceId)"
+          New-Item -ItemType Directory -Force -Path $vsInstDir | Out-Null
+          Set-Content -Path (Join-Path $vsInstDir "sdk.txt") -Value "UsePreviews=True" -Encoding ASCII
+          Write-Host "Desktop MSBuild: $desktopMsbuild ($((& $desktopMsbuild -version -nologo | Select-Object -Last 1)))"
+
+          # 1. net472 native test executable: Microsoft.DotNet.MSBuildSdkResolver.Tests.exe
+          $resolverExe = (Get-ChildItem -Path "artifacts\bin" -Recurse -Filter "Microsoft.DotNet.MSBuildSdkResolver.Tests.exe" | Where-Object { $_.FullName -like "*net472*" } | Select-Object -First 1).FullName
+          $sw1 = [Diagnostics.Stopwatch]::StartNew()
+          & $resolverExe --report-trx --report-trx-filename resolver-net472.trx --results-directory $resultsDir
+          if ($LASTEXITCODE -ne 0) { throw "MSBuildSdkResolver.Tests (net472) failed ($LASTEXITCODE)" }
+          $sw1.Stop()
+          Write-Host ("MSBuildSdkResolver.Tests (net472) elapsed: {0:N2}s" -f $sw1.Elapsed.TotalSeconds)
+
+          # 2. net472 native test executable: Microsoft.Win32.Msi.Tests.exe
+          $msiExe = (Get-ChildItem -Path "artifacts\bin" -Recurse -Filter "Microsoft.Win32.Msi.Tests.exe" | Where-Object { $_.FullName -like "*net472*" } | Select-Object -First 1).FullName
+          $sw2 = [Diagnostics.Stopwatch]::StartNew()
+          & $msiExe --report-trx --report-trx-filename msi-net472.trx --results-directory $resultsDir
+          if ($LASTEXITCODE -ne 0) { throw "Microsoft.Win32.Msi.Tests (net472) failed ($LASTEXITCODE)" }
+          $sw2.Stop()
+          Write-Host ("Microsoft.Win32.Msi.Tests (net472) elapsed: {0:N2}s" -f $sw2.Elapsed.TotalSeconds)
+
+          # 3. Desktop MSBuild (TestFullMSBuild=true): Microsoft.NET.Build.Tests (TaskHostFactoryTests + GivenThatWeWantToBuildALibrary)
+          $buildTestsDll = (Get-ChildItem -Path "artifacts\bin" -Recurse -Filter "Microsoft.NET.Build.Tests.dll" | Where-Object { $_.DirectoryName -like "*Microsoft.NET.Build.Tests*" } | Select-Object -First 1).FullName
+          if (-not $buildTestsDll) { throw "Could not find Microsoft.NET.Build.Tests.dll" }
+          $env:DOTNET_SDK_TEST_MSBUILD_PATH = $desktopMsbuild
+          $sw3 = [Diagnostics.Stopwatch]::StartNew()
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" exec $buildTestsDll `
+            --filter "FullyQualifiedName~TaskHostFactoryTests.|FullyQualifiedName~GivenThatWeWantToBuildALibrary.It_builds_the_library|FullyQualifiedName~GivenThatWeWantToBuildALibrary.It_can_use_implicitly_defined_compilation_constants" `
+            --report-trx --report-trx-filename build-fullfx.trx --results-directory $resultsDir
+          if ($LASTEXITCODE -ne 0) { throw "Microsoft.NET.Build.Tests (FullFramework MSBuild) failed ($LASTEXITCODE)" }
+          $sw3.Stop()
+          Write-Host ("Microsoft.NET.Build.Tests (FullFramework MSBuild) elapsed: {0:N2}s" -f $sw3.Elapsed.TotalSeconds)
+
+          @'
+          import glob, os, sys, xml.etree.ElementTree as ET
+          ns = {"t": "http://microsoft.com/schemas/VisualStudio/TeamTest/2010"}
+          for trx in sorted(glob.glob(os.path.join(sys.argv[1], "*.trx"))):
+              root = ET.parse(trx).getroot()
+              c = root.find(".//t:Counters", ns)
+              print(f"[TRX] {os.path.basename(trx)}: total={c.attrib.get('total')} passed={c.attrib.get('passed')} failed={c.attrib.get('failed')} notExecuted={c.attrib.get('notExecuted')}")
+              for r in root.findall(".//t:UnitTestResult", ns):
+                  name = r.attrib.get("testName", "")
+                  if "CLR4TaskHost" in name or "TaskHostFactory" in name:
+                      print(f"  verified FullFx test: {name} -> {r.attrib.get('outcome')} ({r.attrib.get('duration')})")
+          '@ | python - $resultsDir
+
+  win-inplace:
+    if: contains(github.event.head_commit.message, '[inplace]')
+    name: Windows In-Place Comparison (Build + Core + FullFx on 1 Runner)
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 15
+    env:
+      NUGET_PACKAGES: ${{ github.workspace }}\.packages
+      DOTNET_ROOT: ${{ github.workspace }}\.dotnet
+      DOTNET_INSTALL_DIR: ${{ github.workspace }}\.dotnet
+      DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR: ${{ github.workspace }}\.dotnet
+    steps:
+      - name: Configure git longpaths & verify Defender
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.longpaths true
+          $mp = Get-MpComputerStatus
+          if ($mp.RealTimeProtectionEnabled) {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP, 'D:\a'
+            Set-MpPreference -DisableRealtimeMonitoring $true
+          }
+
+      - name: Checkout PR branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 25
+          persist-credentials: false
+
+      - name: Stream-restore deps + build + frozen test cache from ghcr.io
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $orasDir = Join-Path $env:RUNNER_TEMP "oras-bin"
+          New-Item -ItemType Directory -Force -Path $orasDir | Out-Null
+          $orasZip = Join-Path $env:RUNNER_TEMP "oras.zip"
+          Invoke-WebRequest -Uri "https://github.com/oras-project/oras/releases/download/v$env:ORAS_VERSION/oras_$($env:ORAS_VERSION)_windows_amd64.zip" -OutFile $orasZip -UseBasicParsing
+          Expand-Archive -Path $orasZip -DestinationPath $orasDir -Force
+          $orasExe = Join-Path $orasDir "oras.exe"
+          $env:GH_TOKEN | & $orasExe login ghcr.io -u $env:GITHUB_ACTOR --password-stdin
+          if ($LASTEXITCODE -ne 0) { throw "oras login failed" }
+
+          New-Item -ItemType Directory -Force -Path "artifacts\bin" | Out-Null
+          @'
+          import concurrent.futures, json, subprocess, sys, time
+          oras_exe, repo, workspace = sys.argv[1], sys.argv[2], sys.argv[3]
+          tags = sys.argv[4:]
+          t_all = time.perf_counter()
+          layers = []
+          for tag in tags:
+              manifest = json.loads(subprocess.check_output([oras_exe, "manifest", "fetch", f"{repo}:{tag}"]))
+              for l in manifest.get("layers", []):
+                  title = l.get("annotations", {}).get("org.opencontainers.image.title", l["digest"][:16])
+                  if tag == "test-base" and title != "win-test-nuget.tar.zst":
+                      continue
+                  layers.append((tag, title, l["digest"], l.get("size", 0)))
+          def stream_layer(item):
+              tag, title, digest, size = item
+              t0 = time.perf_counter()
+              p_oras = subprocess.Popen([oras_exe, "blob", "fetch", f"{repo}@{digest}", "--output", "-"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              p_zstd = subprocess.Popen(["zstd", "-dc", "--long=29"], stdin=p_oras.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              p_tar = subprocess.Popen(["tar", "-C", workspace, "-xf", "-"], stdin=p_zstd.stdout, stderr=subprocess.PIPE)
+              p_oras.stdout.close(); p_zstd.stdout.close()
+              _, tar_err = p_tar.communicate(); _, zstd_err = p_zstd.communicate(); _, oras_err = p_oras.communicate()
+              dt = time.perf_counter() - t0
+              if p_oras.returncode or p_zstd.returncode or p_tar.returncode:
+                  raise RuntimeError(f"{title} failed")
+              mb = size / 1024 / 1024
+              print(f"  [{tag}] {title:<24}: {mb:7.1f} MB in {dt:5.2f}s ({mb/max(dt,0.01):5.1f} MB/s)")
+          with concurrent.futures.ThreadPoolExecutor(max_workers=len(layers)) as ex:
+              for f in concurrent.futures.as_completed([ex.submit(stream_layer, l) for l in layers]):
+                  f.result()
+          print(f"TOTAL in-place stream+extract: {sum(x[3] for x in layers)/1024/1024:.1f} MB in {time.perf_counter()-t_all:.2f}s")
+          '@ | python - $orasExe $env:ORAS_REPO $env:GITHUB_WORKSPACE deps build test-base
+          if ($LASTEXITCODE -ne 0) { throw "stream restore failed" }
+
+      - name: Restore mtimes, incremental build, and run BOTH Core + FullFx tests in-place
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$env:GITHUB_WORKSPACE\.dotnet;$env:PATH"
+          $repoRootProp = "$env:GITHUB_WORKSPACE\"
+
+          @'
+          import json, os, subprocess, time
+          with open("artifacts/.v2-base-state.json", "r", encoding="utf-8") as f:
+              state = json.load(f)
+          base_sha, base_epoch = state["base_sha"], int(state["base_epoch"])
+          if subprocess.run(["git", "cat-file", "-e", f"{base_sha}^{{commit}}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+              subprocess.check_call(["git", "fetch", "--no-tags", "--depth=50", "origin", base_sha])
+          changed = {p.decode("utf-8", errors="surrogateescape") for p in subprocess.check_output(["git", "diff", "--name-only", "-z", "--diff-filter=ACMRT", f"{base_sha}..HEAD"]).split(b"\0") if p}
+          now_ts = time.time()
+          for rel in [p.decode("utf-8", errors="surrogateescape") for p in subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0") if p]:
+              if os.path.exists(rel) and not os.path.islink(rel):
+                  os.utime(rel, (now_ts, now_ts) if rel in changed else (base_epoch, base_epoch))
+          '@ | python -
+
+          $swB = [Diagnostics.Stopwatch]::StartNew()
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" build "src\Layout\redist\redist.csproj" `
+            --no-restore -c Debug /graph /m /nr:false /nologo /tl:off /v:minimal /clp:Summary `
+            /warnaserror "/warnnotaserror:NU1901;NU1902;NU1903;NU1904" `
+            "/p:AdditionalWarningsNotAsErrors=NU1901%3BNU1902%3BNU1903%3BNU1904" `
+            /p:SkipUsingCrossgen=true /p:SkipBuildingInstallers=true /p:SkipBuildingArchives=true /p:_ShouldPublishDotnetAot=false `
+            /p:EnableSourceControlManagerQueries=false /p:EnableSourceLink=false /p:SourceRevisionId=$env:V2_SOURCE_REVISION_ID `
+            /p:ContinuousIntegrationBuild=false /p:TreatWarningsAsErrors=true "/p:RepoRoot=$repoRootProp"
+          if ($LASTEXITCODE -ne 0) { throw "in-place redist failed" }
+
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" build "artifacts\tmp\v2-tests.proj" `
+            --no-restore -c Debug /graph /m /nr:false /nologo /tl:off /v:minimal /clp:Summary `
+            /p:EnableSourceControlManagerQueries=false /p:EnableSourceLink=false `
+            /p:SourceRevisionId=$env:V2_SOURCE_REVISION_ID /p:ContinuousIntegrationBuild=false `
+            /p:TreatWarningsAsErrors=true "/p:RepoRoot=$repoRootProp"
+          if ($LASTEXITCODE -ne 0) { throw "in-place tests build failed" }
+          $swB.Stop()
+          Write-Host ("In-place incremental build elapsed: {0:N2}s" -f $swB.Elapsed.TotalSeconds)
+
+          $resultsDir = Join-Path $env:RUNNER_TEMP "inplace-trx"
+          New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
+          $dotnetExe = "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe"
+
+          # Run Core tests in-place
+          $swC = [Diagnostics.Stopwatch]::StartNew()
+          & $dotnetExe exec "$env:GITHUB_WORKSPACE\artifacts\bin\redist\Debug\dotnet.Tests.dll" `
+            --filter "FullyQualifiedName~GivenWorkloadManifestUpdater.|FullyQualifiedName~GivenDotnetHelp.|FullyQualifiedName~ParserTests." `
+            --report-trx --report-trx-filename dotnet-core.trx --results-directory $resultsDir
+          if ($LASTEXITCODE -ne 0) { throw "in-place dotnet.Tests failed" }
+          $cliUtilsDll = (Get-ChildItem -Path "artifacts\bin\Microsoft.DotNet.Cli.Utils.Tests" -Recurse -Filter "Microsoft.DotNet.Cli.Utils.Tests.dll" | Select-Object -First 1).FullName
+          & $dotnetExe exec $cliUtilsDll --report-trx --report-trx-filename cli-utils.trx --results-directory $resultsDir
+          if ($LASTEXITCODE -ne 0) { throw "in-place Cli.Utils.Tests failed" }
+          $swC.Stop()
+          Write-Host ("In-place Core tests elapsed: {0:N2}s" -f $swC.Elapsed.TotalSeconds)
+
+          # Run FullFx tests in-place
+          $swF = [Diagnostics.Stopwatch]::StartNew()
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsInfo = (& $vswhere -all -prerelease -latest -products * -requires Microsoft.Component.MSBuild -format json | ConvertFrom-Json)[0]
+          $desktopMsbuild = Join-Path $vsInfo.installationPath "MSBuild\Current\Bin\MSBuild.exe"
+          $vsMajor = $vsInfo.installationVersion.Split('.')[0]
+          $vsInstDir = Join-Path $env:USERPROFILE "AppData\Local\Microsoft\VisualStudio\$vsMajor.0_$($vsInfo.instanceId)"
+          New-Item -ItemType Directory -Force -Path $vsInstDir | Out-Null
+          Set-Content -Path (Join-Path $vsInstDir "sdk.txt") -Value "UsePreviews=True" -Encoding ASCII
+
+          $resolverExe = (Get-ChildItem -Path "artifacts\bin" -Recurse -Filter "Microsoft.DotNet.MSBuildSdkResolver.Tests.exe" | Where-Object { $_.FullName -like "*net472*" } | Select-Object -First 1).FullName
+          & $resolverExe --report-trx --report-trx-filename resolver-net472.trx --results-directory $resultsDir
+          if ($LASTEXITCODE -ne 0) { throw "in-place resolver net472 failed" }
+          $msiExe = (Get-ChildItem -Path "artifacts\bin" -Recurse -Filter "Microsoft.Win32.Msi.Tests.exe" | Where-Object { $_.FullName -like "*net472*" } | Select-Object -First 1).FullName
+          & $msiExe --report-trx --report-trx-filename msi-net472.trx --results-directory $resultsDir
+          if ($LASTEXITCODE -ne 0) { throw "in-place msi net472 failed" }
+
+          $buildTestsDll = (Get-ChildItem -Path "artifacts\bin" -Recurse -Filter "Microsoft.NET.Build.Tests.dll" | Where-Object { $_.DirectoryName -like "*Microsoft.NET.Build.Tests*" } | Select-Object -First 1).FullName
+          if (-not $buildTestsDll) { throw "Could not find Microsoft.NET.Build.Tests.dll" }
+          $env:DOTNET_SDK_TEST_MSBUILD_PATH = $desktopMsbuild
+          & $dotnetExe exec $buildTestsDll `
+            --filter "FullyQualifiedName~TaskHostFactoryTests.|FullyQualifiedName~GivenThatWeWantToBuildALibrary.It_builds_the_library|FullyQualifiedName~GivenThatWeWantToBuildALibrary.It_can_use_implicitly_defined_compilation_constants" `
+            --report-trx --report-trx-filename build-fullfx.trx --results-directory $resultsDir
+          if ($LASTEXITCODE -ne 0) { throw "in-place build fullfx failed" }
+          $swF.Stop()
+          Write-Host ("In-place FullFx tests elapsed: {0:N2}s" -f $swF.Elapsed.TotalSeconds)

@@ -17,217 +17,567 @@ env:
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
   DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: '0'
   DOTNET_SYSTEM_NET_SECURITY_NOREVOCATIONCHECKBYDEFAULT: 'true'
+  DOTNET_INSTALL_TEST_RUNTIMES: 'true'
+  V2_SOURCE_REVISION_ID: '0000000000000000000000000000000000000000'
+  ORAS_REPO: ghcr.io/lbussell/dotnet-sdk-v2-win
+  ORAS_VERSION: '1.2.2'
 
 jobs:
-  probe:
-    if: contains(github.event.head_commit.message, '[probe]')
-    name: Probe (${{ matrix.runner }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 6
-    strategy:
-      fail-fast: false
-      matrix:
-        runner:
-          - windows-2025-vs2026
-          - windows-latest
+  bake:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[bake]')
+    name: Bake Windows x64 + FullFx ORAS Base
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 25
+    env:
+      NUGET_PACKAGES: ${{ github.workspace }}\.packages
+      DOTNET_ROOT: ${{ github.workspace }}\.dotnet
+      DOTNET_INSTALL_DIR: ${{ github.workspace }}\.dotnet
+      DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR: ${{ github.workspace }}\.dotnet
     steps:
-      - name: Enable git longpaths (and check OS LongPathsEnabled)
-        shell: pwsh
-        run: |
-          git config --global core.longpaths true
-          $lp = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name 'LongPathsEnabled' -ErrorAction SilentlyContinue).LongPathsEnabled
-          Write-Host "OS LongPathsEnabled=$lp"
-
-      - name: Checkout (shallow)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 1
-          persist-credentials: false
-
-      - name: Probe hardware, drives, VS/MSBuild, and tools
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          Write-Host "=== OS & Hardware ==="
-          Write-Host "ImageOS=$env:ImageOS  ImageVersion=$env:ImageVersion"
-          Write-Host "CPUs=$([Environment]::ProcessorCount)"
-          $os = Get-CimInstance Win32_OperatingSystem
-          Write-Host ("RAM Total={0:N1} GB, Free={1:N1} GB" -f ($os.TotalVisibleMemorySize/1MB), ($os.FreePhysicalMemory/1MB))
-          Write-Host "GITHUB_WORKSPACE=$env:GITHUB_WORKSPACE"
-          Write-Host "RUNNER_TEMP=$env:RUNNER_TEMP"
-          Write-Host "TEMP=$env:TEMP"
-
-          Write-Host "`n=== Drives ==="
-          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Root, @{n='UsedGB';e={[math]::Round($_.Used/1GB,2)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,2)}} -AutoSize
-
-          Write-Host "`n=== Visual Studio & MSBuild ==="
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (Test-Path $vswhere) {
-            & $vswhere -all -prerelease -products * -format json | Out-Host
-            $msb = & $vswhere -all -prerelease -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" | Select-Object -First 1
-            Write-Host "Discovered MSBuild.exe: $msb"
-            if ($msb -and (Test-Path $msb)) {
-              & $msb -version -nologo
-            }
-          } else {
-            Write-Host "vswhere not found"
-          }
-          Write-Host "--- eng/print-full-msbuild-path.ps1 ---"
-          try {
-            $fullMsb = & "$env:GITHUB_WORKSPACE\eng\print-full-msbuild-path.ps1"
-            Write-Host "print-full-msbuild-path output: $fullMsb"
-          } catch {
-            Write-Host "print-full-msbuild-path FAILED: $_"
-          }
-
-          Write-Host "`n=== Preinstalled Tools ==="
-          foreach ($tool in @('tar', 'zstd', 'oras', 'python', 'python3', '7z', 'curl.exe', 'git', 'pwsh')) {
-            $cmd = Get-Command $tool -ErrorAction SilentlyContinue
-            if ($cmd) {
-              Write-Host ("{0,-10}: {1}" -f $tool, $cmd.Source)
-            } else {
-              Write-Host ("{0,-10}: NOT FOUND" -f $tool)
-            }
-          }
-          Write-Host "tar --version:"
-          tar --version
-          if (Get-Command zstd -ErrorAction SilentlyContinue) { zstd --version }
-          if (Get-Command oras -ErrorAction SilentlyContinue) { oras version }
-          if (Get-Command python -ErrorAction SilentlyContinue) { python --version }
-
-          Write-Host "`n=== Defender Status (BEFORE) ==="
-          try {
-            $mp = Get-MpComputerStatus
-            Write-Host "RealTimeProtectionEnabled=$($mp.RealTimeProtectionEnabled) BehaviorMonitorEnabled=$($mp.BehaviorMonitorEnabled) IoavProtectionEnabled=$($mp.IoavProtectionEnabled)"
-            $pref = Get-MpPreference
-            Write-Host "DisableRealtimeMonitoring=$($pref.DisableRealtimeMonitoring)"
-            Write-Host "ExclusionPath=$($pref.ExclusionPath -join '; ')"
-          } catch {
-            Write-Host "Get-Mp* error: $_"
-          }
-
-      - name: Benchmark Defender ON vs OFF (tar.zst extract + small-file write)
+      - name: Configure git longpaths & verify Windows Defender
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # Install zstd if missing
-          if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) {
-            Write-Host "Installing zstd..."
-            choco install zstandard -y --no-progress | Out-Null
-            $env:PATH = "C:\ProgramData\chocolatey\bin;$env:PATH"
-          }
-          zstd --version
-
-          # Create a ~5,000-file tar.zst archive from repo src/ files + copies of real PE binaries from Windows
-          $stage = Join-Path $env:RUNNER_TEMP "bench-stage"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          $srcFiles = Get-ChildItem -Path "$env:GITHUB_WORKSPACE\src" -Recurse -File | Select-Object -First 3000
-          $i = 0
-          foreach ($f in $srcFiles) {
-            $sub = Join-Path $stage ("d" + ($i % 50))
-            if (-not (Test-Path $sub)) { New-Item -ItemType Directory -Force -Path $sub | Out-Null }
-            Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $sub ("f$i" + $f.Extension))
-            $i++
-          }
-          # Also add 200 DLLs from System32/dotnet (PE binaries trigger Defender heavily!)
-          $dlls = Get-ChildItem -Path "C:\Program Files\dotnet\shared\Microsoft.NETCore.App" -Recurse -Filter "*.dll" -ErrorAction SilentlyContinue | Select-Object -First 200
-          $peDir = Join-Path $stage "pe"
-          New-Item -ItemType Directory -Force -Path $peDir | Out-Null
-          $j = 0
-          foreach ($d in $dlls) {
-            Copy-Item -LiteralPath $d.FullName -Destination (Join-Path $peDir ("p$j.dll"))
-            $j++
-          }
-          Write-Host "Staged $i source files + $j PE DLLs"
-
-          $archive = Join-Path $env:RUNNER_TEMP "bench.tar.zst"
-          $swPack = [Diagnostics.Stopwatch]::StartNew()
-          cmd /c "tar --format=pax -C `"$stage`" -cf - . | zstd -T0 -3 -q -o `"$archive`""
-          if ($LASTEXITCODE -ne 0) { throw "pack failed with exit code $LASTEXITCODE" }
-          $swPack.Stop()
-          $szMB = [math]::Round((Get-Item $archive).Length / 1MB, 2)
-          Write-Host ("Packed {0} MB in {1:N2}s" -f $szMB, $swPack.Elapsed.TotalSeconds)
-
-          # Extract BEFORE Defender exclusion
-          $outBefore = Join-Path $env:RUNNER_TEMP "extract-before"
-          New-Item -ItemType Directory -Force -Path $outBefore | Out-Null
-          $swBefore = [Diagnostics.Stopwatch]::StartNew()
-          cmd /c "zstd -dc -T0 `"$archive`" | tar -C `"$outBefore`" -xf -"
-          if ($LASTEXITCODE -ne 0) { throw "extract before failed with exit code $LASTEXITCODE" }
-          $swBefore.Stop()
-          Write-Host ("Extract BEFORE Defender exclusion: {0:N2}s" -f $swBefore.Elapsed.TotalSeconds)
-
-          # Apply Defender exclusion + try disabling realtime monitoring
-          $swDef = [Diagnostics.Stopwatch]::StartNew()
-          $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-          Write-Host "IsAdmin=$isAdmin"
-          try {
-            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP, 'D:\a', 'C:\Users\runneradmin'
-            Write-Host "Add-MpPreference SUCCEEDED"
-          } catch {
-            Write-Host "Add-MpPreference FAILED: $_"
-          }
-          try {
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          git config --global core.longpaths true
+          $mp = Get-MpComputerStatus
+          Write-Host "Runner: ImageOS=$env:ImageOS ImageVersion=$env:ImageVersion CPUs=$([Environment]::ProcessorCount)"
+          Write-Host "Defender RealTimeProtectionEnabled=$($mp.RealTimeProtectionEnabled)"
+          if ($mp.RealTimeProtectionEnabled) {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP, 'D:\a'
             Set-MpPreference -DisableRealtimeMonitoring $true
-            Write-Host "Set-MpPreference -DisableRealtimeMonitoring SUCCEEDED"
-          } catch {
-            Write-Host "Set-MpPreference -DisableRealtimeMonitoring FAILED: $_"
+            Write-Host "Applied Defender exclusions & disabled realtime monitoring"
           }
-          $swDef.Stop()
-          Write-Host ("Defender config took {0:N2}s" -f $swDef.Elapsed.TotalSeconds)
+          $sw.Stop()
+          Write-Host ("Setup took {0:N2}s" -f $sw.Elapsed.TotalSeconds)
 
-          $mp2 = Get-MpComputerStatus
-          $pref2 = Get-MpPreference
-          Write-Host "AFTER: RealTimeProtectionEnabled=$($mp2.RealTimeProtectionEnabled) DisableRealtimeMonitoring=$($pref2.DisableRealtimeMonitoring)"
-          Write-Host "AFTER ExclusionPath: $($pref2.ExclusionPath -join '; ')"
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 50
+          persist-credentials: false
 
-          # Extract AFTER Defender exclusion
-          $outAfter = Join-Path $env:RUNNER_TEMP "extract-after"
-          New-Item -ItemType Directory -Force -Path $outAfter | Out-Null
-          $swAfter = [Diagnostics.Stopwatch]::StartNew()
-          cmd /c "zstd -dc -T0 `"$archive`" | tar -C `"$outAfter`" -xf -"
-          if ($LASTEXITCODE -ne 0) { throw "extract after failed with exit code $LASTEXITCODE" }
-          $swAfter.Stop()
-          Write-Host ("Extract AFTER Defender exclusion:  {0:N2}s (speedup={1:N2}x)" -f $swAfter.Elapsed.TotalSeconds, ($swBefore.Elapsed.TotalSeconds / [math]::Max(0.01, $swAfter.Elapsed.TotalSeconds)))
+      - name: Normalize tracked source mtimes to base_epoch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import json, os, subprocess, time
+          t0 = time.perf_counter()
+          head_sha = subprocess.check_output(['git', 'rev-parse', 'HEAD']).decode().strip()
+          commit_epoch = int(subprocess.check_output(['git', 'show', '-s', '--format=%ct', 'HEAD']).decode().strip())
+          base_epoch = min(commit_epoch, int(time.time()) - 3600)
+          raw = subprocess.check_output(['git', 'ls-files', '-z'])
+          files = [p.decode('utf-8', errors='surrogateescape') for p in raw.split(b'\0') if p]
+          touched = 0
+          for rel in files:
+              if os.path.exists(rel) and not os.path.islink(rel):
+                  os.utime(rel, (base_epoch, base_epoch))
+                  touched += 1
+          os.makedirs('artifacts', exist_ok=True)
+          state = {
+              'base_sha': head_sha,
+              'base_epoch': base_epoch,
+              'source_revision_id': os.environ['V2_SOURCE_REVISION_ID'],
+              'tracked_count': touched,
+          }
+          with open('artifacts/.v2-base-state.json', 'w', encoding='utf-8') as f:
+              json.dump(state, f, indent=2)
+          print(f'[bake] Normalized {touched} files to base_epoch={base_epoch} (HEAD={head_sha[:10]}) in {(time.perf_counter()-t0)*1000:.0f} ms')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "normalize mtimes failed ($LASTEXITCODE)" }
 
-          # Verify pax sub-second mtime preservation on Windows tar
-          $origFile = Get-Item (Join-Path $peDir "p0.dll")
-          $restFile = Get-Item (Join-Path $outAfter "pe\p0.dll")
-          Write-Host ("Mtime check: orig={0} rest={1} exact={2}" -f $origFile.LastWriteTimeUtc.Ticks, $restFile.LastWriteTimeUtc.Ticks, ($origFile.LastWriteTimeUtc.Ticks -eq $restFile.LastWriteTimeUtc.Ticks))
+      - name: Bootstrap .dotnet & restore redist + layout helpers + FullFx/Core tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $repoRootProp = "$env:GITHUB_WORKSPACE\"
 
-      - name: Test ORAS install + ghcr.io push/pull smoke test
+          $commonProps = @(
+            "/p:Configuration=Debug",
+            "/p:SkipUsingCrossgen=true",
+            "/p:SkipBuildingInstallers=true",
+            "/p:SkipBuildingArchives=true",
+            "/p:_ShouldPublishDotnetAot=false",
+            "/p:EnableSourceControlManagerQueries=false",
+            "/p:EnableSourceLink=false",
+            "/p:SourceRevisionId=$env:V2_SOURCE_REVISION_ID",
+            "/p:ContinuousIntegrationBuild=false",
+            "/p:RepoRoot=$repoRootProp"
+          )
+
+          & "$env:GITHUB_WORKSPACE\eng\common\build.ps1" `
+            -restore `
+            -msbuildEngine dotnet `
+            -excludeCIBinarylog `
+            -projects "$env:GITHUB_WORKSPACE\src\Layout\redist\redist.csproj" `
+            @commonProps
+          if ($LASTEXITCODE -ne 0) { throw "build.ps1 -restore failed ($LASTEXITCODE)" }
+
+          # Restore extra projects invoked via <MSBuild> in GenerateLayout.targets + FullFx resolver + test projects
+          New-Item -ItemType Directory -Force -Path "artifacts\tmp" | Out-Null
+          $extraProjects = @(
+            "src\Layout\redist\tools\tool_fsc.csproj",
+            "src\BlazorWasmSdk\Tool\Microsoft.NET.Sdk.BlazorWebAssembly.Tool.csproj",
+            "src\StaticWebAssetsSdk\Tool\Microsoft.NET.Sdk.StaticWebAssets.Tool.csproj",
+            "src\RazorSdk\Tool\Microsoft.NET.Sdk.Razor.Tool.csproj",
+            "src\Containers\Microsoft.NET.Build.Containers\Microsoft.NET.Build.Containers.csproj",
+            "src\WebSdk\ProjectSystem\Tasks\Microsoft.NET.Sdk.Web.ProjectSystem.Tasks.csproj",
+            "src\WebSdk\Publish\Tasks\Microsoft.NET.Sdk.Publish.Tasks.csproj",
+            "src\WebSdk\Web\Tasks\Microsoft.NET.Sdk.Web.Tasks.csproj",
+            "src\WebSdk\Worker\Tasks\Microsoft.NET.Sdk.Worker.Tasks.csproj",
+            "src\Resolvers\Microsoft.DotNet.MSBuildSdkResolver\Microsoft.DotNet.MSBuildSdkResolver.csproj",
+            "test\dotnet.Tests\dotnet.Tests.csproj",
+            "test\Microsoft.DotNet.Cli.Utils.Tests\Microsoft.DotNet.Cli.Utils.Tests.csproj",
+            "test\Microsoft.NET.Build.Tests\Microsoft.NET.Build.Tests.csproj",
+            "test\Microsoft.DotNet.MSBuildSdkResolver.Tests\Microsoft.DotNet.MSBuildSdkResolver.Tests.csproj",
+            "test\Microsoft.Win32.Msi.Tests\Microsoft.Win32.Msi.Tests.csproj"
+          )
+          $refsXml = ($extraProjects | ForEach-Object { "    <ProjectReference Include=`"$env:GITHUB_WORKSPACE\$_`" />" }) -join "`n"
+          @"
+          <Project Sdk="Microsoft.Build.Traversal">
+            <ItemGroup>
+          $refsXml
+            </ItemGroup>
+          </Project>
+          "@ | Set-Content -Path "artifacts\tmp\v2-extra-restore.proj" -Encoding UTF8
+
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" restore "artifacts\tmp\v2-extra-restore.proj" @commonProps --nologo -v:minimal
+          if ($LASTEXITCODE -ne 0) { throw "extra restore failed ($LASTEXITCODE)" }
+
+          # Also create & restore v2-tests.proj (Microsoft.Build.Traversal) for fast 1-call /graph incremental test builds
+          $testProjects = @(
+            "src\Resolvers\Microsoft.DotNet.MSBuildSdkResolver\Microsoft.DotNet.MSBuildSdkResolver.csproj",
+            "test\dotnet.Tests\dotnet.Tests.csproj",
+            "test\Microsoft.DotNet.Cli.Utils.Tests\Microsoft.DotNet.Cli.Utils.Tests.csproj",
+            "test\Microsoft.NET.Build.Tests\Microsoft.NET.Build.Tests.csproj",
+            "test\Microsoft.DotNet.MSBuildSdkResolver.Tests\Microsoft.DotNet.MSBuildSdkResolver.Tests.csproj",
+            "test\Microsoft.Win32.Msi.Tests\Microsoft.Win32.Msi.Tests.csproj"
+          )
+          $testRefsXml = ($testProjects | ForEach-Object { "    <ProjectReference Include=`"$env:GITHUB_WORKSPACE\$_`" />" }) -join "`n"
+          @"
+          <Project Sdk="Microsoft.Build.Traversal">
+            <ItemGroup>
+          $testRefsXml
+            </ItemGroup>
+          </Project>
+          "@ | Set-Content -Path "artifacts\tmp\v2-tests.proj" -Encoding UTF8
+
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" restore "artifacts\tmp\v2-tests.proj" @commonProps --nologo -v:minimal
+          if ($LASTEXITCODE -ne 0) { throw "v2-tests restore failed ($LASTEXITCODE)" }
+
+          $sw.Stop()
+          Write-Host ("Total bootstrap + restore elapsed: {0:N1}s" -f $sw.Elapsed.TotalSeconds)
+
+      - name: Build redist.csproj + FullFx resolver + 5 test projects (--no-restore /graph)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$env:GITHUB_WORKSPACE\.dotnet;$env:PATH"
+          $repoRootProp = "$env:GITHUB_WORKSPACE\"
+
+          $commonBuildArgs = @(
+            "--no-restore",
+            "-c", "Debug",
+            "/graph",
+            "/m",
+            "/nr:false",
+            "/nologo",
+            "/tl:off",
+            "/v:minimal",
+            "/clp:Summary;PerformanceSummary",
+            "/warnaserror",
+            "/warnnotaserror:NU1901;NU1902;NU1903;NU1904",
+            "/p:AdditionalWarningsNotAsErrors=NU1901%3BNU1902%3BNU1903%3BNU1904",
+            "/p:SkipUsingCrossgen=true",
+            "/p:SkipBuildingInstallers=true",
+            "/p:SkipBuildingArchives=true",
+            "/p:_ShouldPublishDotnetAot=false",
+            "/p:EnableSourceControlManagerQueries=false",
+            "/p:EnableSourceLink=false",
+            "/p:SourceRevisionId=$env:V2_SOURCE_REVISION_ID",
+            "/p:ContinuousIntegrationBuild=false",
+            "/p:TreatWarningsAsErrors=true",
+            "/p:RepoRoot=$repoRootProp"
+          )
+
+          $sw1 = [Diagnostics.Stopwatch]::StartNew()
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" build "src\Layout\redist\redist.csproj" @commonBuildArgs
+          if ($LASTEXITCODE -ne 0) { throw "redist build failed ($LASTEXITCODE)" }
+          $sw1.Stop()
+          Write-Host ("redist.csproj build elapsed: {0:N1}s" -f $sw1.Elapsed.TotalSeconds)
+
+          $sw2 = [Diagnostics.Stopwatch]::StartNew()
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" build "artifacts\tmp\v2-tests.proj" `
+            --no-restore -c Debug /graph /m /nr:false /nologo /tl:off /v:minimal `
+            "/clp:Summary" `
+            /p:EnableSourceControlManagerQueries=false `
+            /p:EnableSourceLink=false `
+            /p:SourceRevisionId=$env:V2_SOURCE_REVISION_ID `
+            /p:ContinuousIntegrationBuild=false `
+            /p:TreatWarningsAsErrors=true `
+            "/p:RepoRoot=$repoRootProp"
+          if ($LASTEXITCODE -ne 0) { throw "test projects build failed ($LASTEXITCODE)" }
+          $sw2.Stop()
+          Write-Host ("FullFx resolver + 5 test projects build elapsed: {0:N1}s" -f $sw2.Elapsed.TotalSeconds)
+
+          & "$env:GITHUB_WORKSPACE\artifacts\bin\redist\Debug\dotnet\dotnet.exe" --version
+
+      - name: Warm frozen test NuGet cache & smoke-verify Core + FullFramework tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+
+          # Prepare required test root files under artifacts\tmp\Debug\testing
+          $testRoot = "$env:GITHUB_WORKSPACE\artifacts\tmp\Debug\testing"
+          New-Item -ItemType Directory -Force -Path $testRoot | Out-Null
+          Copy-Item "test\Common\Empty.props" "$testRoot\Directory.Build.props" -Force
+          Copy-Item "test\Common\Empty.targets" "$testRoot\Directory.Build.targets" -Force
+          Copy-Item "test\Common\.editorconfig" "$testRoot\.editorconfig" -Force
+          Copy-Item "NuGet.config" "$testRoot\NuGet.config" -Force
+          if (-not (Test-Path "$testRoot\global.json")) { throw "Missing $testRoot\global.json from redist build" }
+
+          # Discover VS 2026 desktop MSBuild and enable preview SDKs
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsInfo = (& $vswhere -all -prerelease -latest -products * -requires Microsoft.Component.MSBuild -format json | ConvertFrom-Json)[0]
+          $desktopMsbuild = Join-Path $vsInfo.installationPath "MSBuild\Current\Bin\MSBuild.exe"
+          $vsMajor = $vsInfo.installationVersion.Split('.')[0]
+          $vsInstDir = Join-Path $env:USERPROFILE "AppData\Local\Microsoft\VisualStudio\$vsMajor.0_$($vsInfo.instanceId)"
+          New-Item -ItemType Directory -Force -Path $vsInstDir | Out-Null
+          Set-Content -Path (Join-Path $vsInstDir "sdk.txt") -Value "UsePreviews=True" -Encoding ASCII
+          Write-Host "Desktop MSBuild: $desktopMsbuild"
+
+          $resultsDir = Join-Path $env:RUNNER_TEMP "bake-smoke-trx"
+          New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
+
+          # 1. Smoke net472 native tests
+          $resolverExe = (Get-ChildItem -Path "artifacts\bin" -Recurse -Filter "Microsoft.DotNet.MSBuildSdkResolver.Tests.exe" | Where-Object { $_.FullName -like "*net472*" } | Select-Object -First 1).FullName
+          $msiExe = (Get-ChildItem -Path "artifacts\bin" -Recurse -Filter "Microsoft.Win32.Msi.Tests.exe" | Where-Object { $_.FullName -like "*net472*" } | Select-Object -First 1).FullName
+          Write-Host "Running net472: $resolverExe"
+          & $resolverExe --report-trx --report-trx-filename resolver-net472.trx --results-directory $resultsDir
+          if ($LASTEXITCODE -ne 0) { throw "resolver net472 tests failed ($LASTEXITCODE)" }
+          Write-Host "Running net472: $msiExe"
+          & $msiExe --report-trx --report-trx-filename msi-net472.trx --results-directory $resultsDir
+          if ($LASTEXITCODE -ne 0) { throw "msi net472 tests failed ($LASTEXITCODE)" }
+
+          # 2. Smoke TestFullMSBuild=true desktop MSBuild tests (also warms artifacts\.nuget\packages!)
+          $buildTestsDll = (Get-ChildItem -Path "artifacts\bin" -Recurse -Filter "Microsoft.NET.Build.Tests.dll" | Where-Object { $_.DirectoryName -like "*Microsoft.NET.Build.Tests*" } | Select-Object -First 1).FullName
+          if (-not $buildTestsDll) { throw "Could not find Microsoft.NET.Build.Tests.dll under artifacts\bin" }
+          Write-Host "Running FullFramework MSBuild tests: $buildTestsDll"
+          $env:DOTNET_SDK_TEST_MSBUILD_PATH = $desktopMsbuild
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" exec $buildTestsDll `
+            --filter "FullyQualifiedName~TaskHostFactoryTests.|FullyQualifiedName~GivenThatWeWantToBuildALibrary.It_builds_the_library|FullyQualifiedName~GivenThatWeWantToBuildALibrary.It_can_use_implicitly_defined_compilation_constants" `
+            --report-trx --report-trx-filename build-fullfx.trx --results-directory $resultsDir
+          if ($LASTEXITCODE -ne 0) { throw "FullFramework Build.Tests failed ($LASTEXITCODE)" }
+          Remove-Item Env:DOTNET_SDK_TEST_MSBUILD_PATH -ErrorAction SilentlyContinue
+
+          # 3. Smoke Core tests (dotnet.Tests + Cli.Utils.Tests)
+          $dotnetTestsDll = "$env:GITHUB_WORKSPACE\artifacts\bin\redist\Debug\dotnet.Tests.dll"
+          if (-not (Test-Path $dotnetTestsDll)) { throw "Missing $dotnetTestsDll" }
+          $cliUtilsTestsDll = (Get-ChildItem -Path "artifacts\bin\Microsoft.DotNet.Cli.Utils.Tests" -Recurse -Filter "Microsoft.DotNet.Cli.Utils.Tests.dll" | Select-Object -First 1).FullName
+          if (-not $cliUtilsTestsDll) { throw "Could not find Microsoft.DotNet.Cli.Utils.Tests.dll" }
+          Write-Host "Running Core dotnet.Tests (GivenWorkloadManifestUpdater): $dotnetTestsDll"
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" exec $dotnetTestsDll `
+            --filter "FullyQualifiedName~GivenWorkloadManifestUpdater." `
+            --report-trx --report-trx-filename dotnet-core.trx --results-directory $resultsDir
+          if ($LASTEXITCODE -ne 0) { throw "dotnet.Tests smoke failed ($LASTEXITCODE)" }
+
+          Write-Host "Running Core Cli.Utils.Tests: $cliUtilsTestsDll"
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" exec $cliUtilsTestsDll `
+            --report-trx --report-trx-filename cli-utils.trx --results-directory $resultsDir
+          if ($LASTEXITCODE -ne 0) { throw "Cli.Utils.Tests smoke failed ($LASTEXITCODE)" }
+
+          # Shut down build servers and clean transient test dirs (preserve the 5 root files + artifacts\.nuget\packages!)
+          & "$env:GITHUB_WORKSPACE\artifacts\bin\redist\Debug\dotnet\dotnet.exe" build-server shutdown | Out-Null
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" build-server shutdown | Out-Null
+          Get-ChildItem -Path $testRoot -Directory | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+
+          $sw.Stop()
+          Write-Host ("Smoke tests & frozen test NuGet cache warmup elapsed: {0:N1}s" -f $sw.Elapsed.TotalSeconds)
+
+      - name: Strip bloat, record base manifest, pack .tar.zst, and push to ghcr.io via ORAS
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $swInstall = [Diagnostics.Stopwatch]::StartNew()
+          $swAll = [Diagnostics.Stopwatch]::StartNew()
+
+          # 1. Strip transient logs and obvious unused bloat in .packages
+          @'
+          import glob, json, os, shutil, time
+
+          def dir_size(path):
+              total = 0
+              if not os.path.exists(path):
+                  return 0
+              for r, _, files in os.walk(path):
+                  for fn in files:
+                      try:
+                          total += os.path.getsize(os.path.join(r, fn))
+                      except OSError:
+                          pass
+              return total
+
+          print('=== Disk usage BEFORE pruning ===')
+          for p in ['.dotnet', '.packages', 'artifacts/toolset', 'artifacts/bin', 'artifacts/bin/redist/Debug/dotnet', 'artifacts/bin/redist/Debug/dotnet-installer', 'artifacts/obj', 'artifacts/packages', 'artifacts/.nuget/packages']:
+              print(f'  {p:<45}: {dir_size(p)/1024/1024:8.1f} MB')
+
+          # Remove transient logs/results
+          for p in ['artifacts/log', 'artifacts/TestResults', 'artifacts/tmp/v2-extra-restore.proj']:
+              if os.path.isdir(p):
+                  shutil.rmtree(p, ignore_errors=True)
+              elif os.path.isfile(p):
+                  os.remove(p)
+
+          # Prune unused packages (WiX toolset only used when SkipBuildingInstallers=false, plus cross-OS runtime/host packs)
+          removed_pkg_bytes = 0
+          removed_pkgs = 0
+          if os.path.isdir('.packages'):
+              for name in os.listdir('.packages'):
+                  nl = name.lower()
+                  full = os.path.join('.packages', name)
+                  if not os.path.isdir(full):
+                      continue
+                  if nl.startswith('microsoft.wixtoolset.') or any(tok in nl for tok in ('.linux-', '.osx-', '.android-', '.ios-', '.browser-', '.maccatalyst-', '.tvos-')):
+                      sz = dir_size(full)
+                      shutil.rmtree(full, ignore_errors=True)
+                      removed_pkg_bytes += sz
+                      removed_pkgs += 1
+
+          # Strip raw .nupkg archives from pure compile/analyzer/test packages (keep ALL bundled templates/tools/runtimes/ilcompiler/illink/fsharp nupkgs!)
+          keep_nupkg_prefixes = (
+              'microsoft.netcore.app.',
+              'microsoft.aspnetcore.app.',
+              'microsoft.windowsdesktop.app.',
+              'microsoft.dotnet.common.',
+              'microsoft.dotnet.web.',
+              'microsoft.fsharp.compiler',
+              'dotnet-',
+              'microsoft.net.sdk.',
+              'microsoft.build.tasks.git',
+              'aspnetcoretools',
+          )
+          keep_nupkg_substrings = ('template', 'tool', 'ilcompiler', 'illink', 'manifest')
+          removed_nupkg_bytes = 0
+          removed_nupkgs = 0
+          if os.path.isdir('.packages'):
+              for name in os.listdir('.packages'):
+                  nl = name.lower()
+                  if nl.startswith(keep_nupkg_prefixes) or any(sub in nl for sub in keep_nupkg_substrings):
+                      continue
+                  pkg_root = os.path.join('.packages', name)
+                  if not os.path.isdir(pkg_root):
+                      continue
+                  for r, _, files in os.walk(pkg_root):
+                      for fn in files:
+                          if fn.endswith('.nupkg'):
+                              fp = os.path.join(r, fn)
+                              try:
+                                  sz = os.path.getsize(fp)
+                                  os.remove(fp)
+                                  removed_nupkg_bytes += sz
+                                  removed_nupkgs += 1
+                              except OSError:
+                                  pass
+
+          print(f'Pruned {removed_pkgs} unused packages ({removed_pkg_bytes/1024/1024:.1f} MB) + {removed_nupkgs} safe raw .nupkg files ({removed_nupkg_bytes/1024/1024:.1f} MB)')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "prune failed ($LASTEXITCODE)" }
+
+          # Self-verify incremental no-op redist.csproj AFTER pruning so no required .nupkg was accidentally stripped!
+          $swVerify = [Diagnostics.Stopwatch]::StartNew()
+          $env:PATH = "$env:GITHUB_WORKSPACE\.dotnet;$env:PATH"
+          $repoRootProp = "$env:GITHUB_WORKSPACE\"
+          & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" build "src\Layout\redist\redist.csproj" `
+            --no-restore -c Debug /graph /m /nr:false /nologo /tl:off /v:minimal /clp:Summary `
+            /warnaserror "/warnnotaserror:NU1901;NU1902;NU1903;NU1904" `
+            "/p:AdditionalWarningsNotAsErrors=NU1901%3BNU1902%3BNU1903%3BNU1904" `
+            /p:SkipUsingCrossgen=true /p:SkipBuildingInstallers=true /p:SkipBuildingArchives=true /p:_ShouldPublishDotnetAot=false `
+            /p:EnableSourceControlManagerQueries=false /p:EnableSourceLink=false /p:SourceRevisionId=$env:V2_SOURCE_REVISION_ID `
+            /p:ContinuousIntegrationBuild=false /p:TreatWarningsAsErrors=true "/p:RepoRoot=$repoRootProp"
+          if ($LASTEXITCODE -ne 0) { throw "Post-prune no-op incremental verification failed ($LASTEXITCODE)" }
+          $swVerify.Stop()
+          Write-Host ("Post-prune no-op incremental verification PASSED in {0:N1}s" -f $swVerify.Elapsed.TotalSeconds)
+
+          @'
+          import glob, json, os, time
+
+          def dir_size(path):
+              total = 0
+              if not os.path.exists(path):
+                  return 0
+              for r, _, files in os.walk(path):
+                  for fn in files:
+                      try:
+                          total += os.path.getsize(os.path.join(r, fn))
+                      except OSError:
+                          pass
+              return total
+
+          # Record sample output mtimes and full base manifest for fast delta computation in PR builds
+          with open('artifacts/.v2-base-state.json', 'r', encoding='utf-8') as f:
+              state = json.load(f)
+
+          samples = []
+          for cand in glob.glob('artifacts/obj/redist/Debug/*/incremental-layout/*.complete')[:1] + glob.glob('artifacts/bin/redist/Debug/dotnet/sdk/*/dotnet.dll')[:1]:
+              st = os.stat(cand)
+              samples.append({'path': cand.replace('\\', '/'), 'mtime_ns': st.st_mtime_ns, 'size': st.st_size})
+          state['sample_outputs'] = samples
+          state['bake_end_epoch'] = int(time.time())
+          with open('artifacts/.v2-base-state.json', 'w', encoding='utf-8') as f:
+              json.dump(state, f, indent=2)
+
+          # Manifest of artifacts/bin (excluding dotnet-installer and 12.0.100-dev) + artifacts/tmp/Debug/testing/global.json
+          manifest = {}
+          for r, dirs, files in os.walk('artifacts/bin'):
+              rel_r = r.replace('\\', '/')
+              if rel_r in ('artifacts/bin/redist/Debug/dotnet-installer', 'artifacts/bin/redist/Debug/12.0.100-dev') or rel_r.startswith(('artifacts/bin/redist/Debug/dotnet-installer/', 'artifacts/bin/redist/Debug/12.0.100-dev/')):
+                  dirs[:] = []
+                  continue
+              for fn in files:
+                  fp = os.path.join(r, fn)
+                  rel = fp.replace('\\', '/')
+                  st = os.stat(fp)
+                  manifest[rel] = [st.st_size, st.st_mtime_ns]
+          gj = 'artifacts/tmp/Debug/testing/global.json'
+          if os.path.exists(gj):
+              st = os.stat(gj)
+              manifest[gj] = [st.st_size, st.st_mtime_ns]
+          with open('artifacts/.v2-base-manifest.json', 'w', encoding='utf-8') as f:
+              json.dump(manifest, f)
+          print(f'Recorded base manifest with {len(manifest)} entries')
+
+          print('=== Disk usage AFTER pruning ===')
+          for p in ['.dotnet', '.packages', 'artifacts/toolset', 'artifacts/bin', 'artifacts/obj', 'artifacts/packages', 'artifacts/.nuget/packages']:
+              print(f'  {p:<45}: {dir_size(p)/1024/1024:8.1f} MB')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "prune + manifest failed ($LASTEXITCODE)" }
+
+          # 2. Install ORAS
           $orasDir = Join-Path $env:RUNNER_TEMP "oras-bin"
           New-Item -ItemType Directory -Force -Path $orasDir | Out-Null
-          $orasVer = "1.2.2"
           $orasZip = Join-Path $env:RUNNER_TEMP "oras.zip"
-          Invoke-WebRequest -Uri "https://github.com/oras-project/oras/releases/download/v${orasVer}/oras_${orasVer}_windows_amd64.zip" -OutFile $orasZip -UseBasicParsing
+          Invoke-WebRequest -Uri "https://github.com/oras-project/oras/releases/download/v$env:ORAS_VERSION/oras_$($env:ORAS_VERSION)_windows_amd64.zip" -OutFile $orasZip -UseBasicParsing
           Expand-Archive -Path $orasZip -DestinationPath $orasDir -Force
           $orasExe = Join-Path $orasDir "oras.exe"
-          $swInstall.Stop()
-          Write-Host ("ORAS installed in {0:N2}s" -f $swInstall.Elapsed.TotalSeconds)
-          & $orasExe version
-
           $env:GH_TOKEN | & $orasExe login ghcr.io -u $env:GITHUB_ACTOR --password-stdin
+          if ($LASTEXITCODE -ne 0) { throw "oras login failed" }
 
-          $archive = Join-Path $env:RUNNER_TEMP "bench.tar.zst"
-          $tag = "ghcr.io/lbussell/dotnet-sdk-v2-win:probe-$($env:ImageOS)"
-          Push-Location $env:RUNNER_TEMP
-          $swPush = [Diagnostics.Stopwatch]::StartNew()
-          & $orasExe push $tag "bench.tar.zst:application/vnd.dotnet.sdk.layer.tar+zstd"
-          $swPush.Stop()
-          $szMB = [math]::Round((Get-Item $archive).Length / 1MB, 2)
-          Write-Host ("ORAS push {0} MB -> {1} in {2:N2}s ({3:N1} MB/s)" -f $szMB, $tag, $swPush.Elapsed.TotalSeconds, ($szMB / [math]::Max(0.01, $swPush.Elapsed.TotalSeconds)))
+          # 3. Pack 6 lean .tar.zst layers using bsdtar --format=pax + zstd --long=29 (with strict exit-code & size checks!)
+          $outDir = Join-Path $env:RUNNER_TEMP "oras-layers"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-          $pullDir = Join-Path $env:RUNNER_TEMP "oras-pull"
-          New-Item -ItemType Directory -Force -Path $pullDir | Out-Null
-          $swPull = [Diagnostics.Stopwatch]::StartNew()
-          & $orasExe pull $tag -o $pullDir
-          $swPull.Stop()
-          Write-Host ("ORAS pull {0} MB <- {1} in {2:N2}s ({3:N1} MB/s)" -f $szMB, $tag, $swPull.Elapsed.TotalSeconds, ($szMB / [math]::Max(0.01, $swPull.Elapsed.TotalSeconds)))
+          # Collect test bin entries under artifacts/bin/redist/Debug excluding dotnet, dotnet-installer, 12.0.100-dev
+          $redistTestEntries = Get-ChildItem -Path "artifacts\bin\redist\Debug" | Where-Object {
+            $_.Name -notin @("dotnet", "dotnet-installer", "12.0.100-dev")
+          } | ForEach-Object { "artifacts/bin/redist/Debug/$($_.Name)" }
+          $testBinsList = Join-Path $env:RUNNER_TEMP "test-bins-list.txt"
+          @(
+            $redistTestEntries
+            "artifacts/bin/Tests"
+            "artifacts/bin/Microsoft.NET.Build.Tests"
+            "artifacts/bin/Microsoft.DotNet.MSBuildSdkResolver.Tests"
+            "artifacts/bin/Microsoft.DotNet.Cli.Utils.Tests"
+            "artifacts/bin/Microsoft.DotNet.Cli.Utils.ProcessLifecycle.TestApp"
+            "artifacts/bin/Microsoft.Win32.Msi.Tests"
+          ) | Where-Object { Test-Path $_ } | Set-Content -Path $testBinsList -Encoding ASCII
+          Write-Host "win-test-bins entries: $((Get-Content $testBinsList).Count)"
+
+          # Lean .dotnet host for test runners (only dotnet.exe, host/, and 12.* shared runtimes; stage-2 SDK keeps ALL 6.0-12.0 runtimes!)
+          $testSdkList = Join-Path $env:RUNNER_TEMP "test-sdk-list.txt"
+          $leanDotnetEntries = @(
+            ".dotnet/dotnet.exe"
+            ".dotnet/host"
+          )
+          foreach ($fx in @("Microsoft.NETCore.App", "Microsoft.AspNetCore.App", "Microsoft.WindowsDesktop.App")) {
+            $fxDir = ".dotnet\shared\$fx"
+            if (Test-Path $fxDir) {
+              Get-ChildItem -Path $fxDir -Directory | Where-Object { $_.Name -like "12.*" } | ForEach-Object {
+                $leanDotnetEntries += ".dotnet/shared/$fx/$($_.Name)"
+              }
+            }
+          }
+          @(
+            $leanDotnetEntries
+            "artifacts/bin/redist/Debug/dotnet"
+            "artifacts/bin/Debug/Sdks"
+            "artifacts/bin/Microsoft.DotNet.MSBuildSdkResolver"
+            "artifacts/tmp/Debug/testing"
+          ) | Where-Object { Test-Path $_ } | Set-Content -Path $testSdkList -Encoding ASCII
+          Write-Host "win-test-sdk entries: $((Get-Content $testSdkList).Count)"
+
+          # Collect disjoint build-rest entries (artifacts/bin/* excluding redist, plus obj/packages/tmp/state/manifest)
+          $buildRestList = Join-Path $env:RUNNER_TEMP "build-rest-list.txt"
+          $binNonRedist = Get-ChildItem -Path "artifacts\bin" | Where-Object { $_.Name -ne "redist" } | ForEach-Object { "artifacts/bin/$($_.Name)" }
+          @(
+            $binNonRedist
+            "artifacts/obj"
+            "artifacts/packages"
+            "artifacts/tmp"
+            "artifacts/.v2-base-state.json"
+            "artifacts/.v2-base-manifest.json"
+          ) | Where-Object { Test-Path $_ } | Set-Content -Path $buildRestList -Encoding ASCII
+
+          New-Item -ItemType Directory -Force -Path "artifacts\.nuget\packages" | Out-Null
+
+          @'
+          import os, subprocess, sys, time
+
+          workspace, out_dir, test_sdk_list, test_bins_list, build_rest_list = sys.argv[1:6]
+
+          layers = [
+              ("win-dotnet.tar.zst", [".dotnet"]),
+              ("win-packages.tar.zst", [".packages", "artifacts/toolset"]),
+              ("win-build-redist.tar.zst", ["artifacts/bin/redist"]),
+              ("win-build-rest.tar.zst", ["-T", build_rest_list]),
+              ("win-test-sdk.tar.zst", ["-T", test_sdk_list]),
+              ("win-test-bins.tar.zst", ["-T", test_bins_list]),
+              ("win-test-nuget.tar.zst", ["artifacts/.nuget/packages"]),
+          ]
+
+          for name, args in layers:
+              dest = os.path.join(out_dir, name)
+              t0 = time.perf_counter()
+              tar_cmd = ["tar", "--format=pax", "-cf", "-", "-C", workspace] + args
+              zstd_cmd = ["zstd", "-T0", "-3", "--long=29", "-q", "-o", dest]
+              p_tar = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              p_zstd = subprocess.Popen(zstd_cmd, stdin=p_tar.stdout, stderr=subprocess.PIPE)
+              p_tar.stdout.close()
+              _, zstd_err = p_zstd.communicate()
+              _, tar_err = p_tar.communicate()
+              dt = time.perf_counter() - t0
+              if p_tar.returncode != 0 or p_zstd.returncode != 0:
+                  raise RuntimeError(
+                      f"Pack {name} failed: tar={p_tar.returncode} ({tar_err.decode(errors='replace')}), "
+                      f"zstd={p_zstd.returncode} ({zstd_err.decode(errors='replace')})"
+                  )
+              sz = os.path.getsize(dest)
+              if sz < 10240:
+                  raise RuntimeError(f"Pack {name} unexpectedly tiny: {sz} bytes! tar_err={tar_err.decode(errors='replace')}")
+              print(f"Packed {name:<24}: {sz/1024/1024:7.1f} MB in {dt:5.1f}s")
+          '@ | python - $env:GITHUB_WORKSPACE $outDir $testSdkList $testBinsList $buildRestList
+          if ($LASTEXITCODE -ne 0) { throw "Packing layers failed ($LASTEXITCODE)" }
+
+          # 4. Push 3 tags to ghcr.io/lbussell/dotnet-sdk-v2-win
+          Push-Location $outDir
+          $mt = "application/vnd.dotnet.sdk.layer.tar+zstd"
+          foreach ($push in @(
+            @{ tag = "deps";      files = @("win-dotnet.tar.zst:$mt", "win-packages.tar.zst:$mt") },
+            @{ tag = "build";     files = @("win-build-redist.tar.zst:$mt", "win-build-rest.tar.zst:$mt") },
+            @{ tag = "test-base"; files = @("win-test-sdk.tar.zst:$mt", "win-test-bins.tar.zst:$mt", "win-test-nuget.tar.zst:$mt") }
+          )) {
+            $swP = [Diagnostics.Stopwatch]::StartNew()
+            & $orasExe push "$($env:ORAS_REPO):$($push.tag)" @($push.files)
+            if ($LASTEXITCODE -ne 0) { throw "oras push $($push.tag) failed ($LASTEXITCODE)" }
+            $swP.Stop()
+            $totMB = ($push.files | ForEach-Object { (Get-Item ($_.Split(':')[0])).Length } | Measure-Object -Sum).Sum / 1MB
+            Write-Host ("ORAS push :{0,-10} {1,7:N1} MB in {2,5:N1}s ({3:N1} MB/s)" -f $push.tag, $totMB, $swP.Elapsed.TotalSeconds, ($totMB / [math]::Max(0.1, $swP.Elapsed.TotalSeconds)))
+          }
           Pop-Location
+
+          $swAll.Stop()
+          Write-Host ("Total prune + pack + push elapsed: {0:N1}s" -f $swAll.Elapsed.TotalSeconds)
+
