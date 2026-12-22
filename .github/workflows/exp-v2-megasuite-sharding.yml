@@ -1,0 +1,613 @@
+name: "Phase1-E: Mega-Suite Sharding & Frozen Offline NuGet Cache"
+
+on:
+  push:
+    branches:
+      - 'exp/gha-v2-megasuite-sharding'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Execution mode: bake (stock feeds + publish GHCR cache) or offline (pull GHCR cache + offline NuGet)"
+        required: false
+        default: "bake"
+        type: choice
+        options:
+          - bake
+          - offline
+      suites:
+        description: "Which mega-suites to run"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - blazor-swa
+          - dotnet-new
+          - dotnet-tests
+      blazor_shards:
+        description: "Shard count for Microsoft.NET.Sdk.BlazorWebAssembly.Tests"
+        required: false
+        default: "4"
+        type: string
+      swa_shards:
+        description: "Shard count for Microsoft.NET.Sdk.StaticWebAssets.Tests"
+        required: false
+        default: "3"
+        type: string
+      dotnet_new_shards:
+        description: "Shard count for dotnet-new.IntegrationTests"
+        required: false
+        default: "4"
+        type: string
+      dotnet_tests_shards:
+        description: "Shard count for dotnet.Tests"
+        required: false
+        default: "6"
+        type: string
+      cache_tag:
+        description: "GHCR ORAS tag for frozen test NuGet cache"
+        required: false
+        default: "megasuites-v1"
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  DOTNET_CLI_TELEMETRY_SESSIONID: gha-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 1
+  DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: 0
+  DOTNET_INSTALL_TEST_RUNTIMES: false
+  DOTNET_NOLOGO: 1
+  DOTNET_SYSTEM_NET_SECURITY_NOREVOCATIONCHECKBYDEFAULT: true
+  GHCR_BASE_IMAGE: ghcr.io/lbussell/dotnet-sdk-ci-base:exp3
+  GHCR_NUGET_REPO: ghcr.io/lbussell/dotnet-sdk-test-nuget
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: ghcr.io/lbussell/dotnet-sdk-ci-base:exp3
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    outputs:
+      mode: ${{ steps.cfg.outputs.mode }}
+      cache_tag: ${{ steps.cfg.outputs.cache_tag }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Resolve run configuration
+        id: cfg
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODE="${{ github.event.inputs.mode || 'bake' }}"
+          SUITES="${{ github.event.inputs.suites || 'all' }}"
+          CACHE_TAG="${{ github.event.inputs.cache_tag || 'megasuites-v1' }}"
+          BLAZOR_SHARDS="${{ github.event.inputs.blazor_shards || '4' }}"
+          SWA_SHARDS="${{ github.event.inputs.swa_shards || '3' }}"
+          DOTNET_NEW_SHARDS="${{ github.event.inputs.dotnet_new_shards || '4' }}"
+          DOTNET_TESTS_SHARDS="${{ github.event.inputs.dotnet_tests_shards || '6' }}"
+
+          # On push, default to offline if eng/ci/megasuite-class-durations.json exists, else bake
+          if [ "${{ github.event_name }}" = "push" ] && [ -f "eng/ci/megasuite-class-durations.json" ]; then
+            MODE="offline"
+          fi
+
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "suites=$SUITES" >> "$GITHUB_OUTPUT"
+          echo "cache_tag=$CACHE_TAG" >> "$GITHUB_OUTPUT"
+          echo "blazor_shards=$BLAZOR_SHARDS" >> "$GITHUB_OUTPUT"
+          echo "swa_shards=$SWA_SHARDS" >> "$GITHUB_OUTPUT"
+          echo "dotnet_new_shards=$DOTNET_NEW_SHARDS" >> "$GITHUB_OUTPUT"
+          echo "dotnet_tests_shards=$DOTNET_TESTS_SHARDS" >> "$GITHUB_OUTPUT"
+          echo "Resolved config: mode=$MODE suites=$SUITES cache_tag=$CACHE_TAG shards=($BLAZOR_SHARDS,$SWA_SHARDS,$DOTNET_NEW_SHARDS,$DOTNET_TESTS_SHARDS)"
+
+      - name: Install zstd and link pre-baked SDK cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends zstd >/dev/null
+          ln -s /opt/sdk-cache/dotnet "$PWD/.dotnet"
+          ln -s /opt/sdk-cache/artifacts "$PWD/artifacts"
+          chmod +x scripts/PrepareOfflineTestNuGet.sh scripts/ShardTests.py
+          ./artifacts/bin/redist/Debug/dotnet/dotnet --version
+
+      - name: Build target mega-suite test assemblies once
+        id: build-tests
+        shell: bash
+        env:
+          NUGET_PACKAGES: /opt/sdk-cache/packages
+        run: |
+          set -euo pipefail
+          SUITES="${{ steps.cfg.outputs.suites }}"
+          T0=$(date +%s%3N)
+
+          mkdir -p artifacts/tmp/Debug/testing/testpackages
+          stage_dir="$RUNNER_TEMP/test-bins-stage"
+          mkdir -p "$stage_dir"
+
+          declare -a PROJECTS=()
+          if [ "$SUITES" = "all" ] || [ "$SUITES" = "blazor-swa" ]; then
+            PROJECTS+=(
+              "test/Microsoft.NET.Sdk.BlazorWebAssembly.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.Tests.csproj"
+              "test/Microsoft.NET.Sdk.StaticWebAssets.Tests/Microsoft.NET.Sdk.StaticWebAssets.Tests.csproj"
+            )
+          fi
+          if [ "$SUITES" = "all" ] || [ "$SUITES" = "dotnet-new" ]; then
+            PROJECTS+=(
+              "test/dotnet-new.IntegrationTests/dotnet-new.IntegrationTests.csproj"
+            )
+          fi
+          if [ "$SUITES" = "dotnet-tests" ]; then
+            PROJECTS+=(
+              "test/dotnet.Tests/dotnet.Tests.csproj"
+            )
+          fi
+
+          # Also compile Microsoft.NET.Build.Tests once if running all to verify GivenThatWeWantToFloatWarningLevels fix compiles cleanly
+          if [ "$SUITES" = "all" ]; then
+            ./.dotnet/dotnet build test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj -c Debug --nologo -tl:off -v:minimal
+          fi
+
+          for proj in "${PROJECTS[@]}"; do
+            echo "=== Building $proj ==="
+            ./.dotnet/dotnet build "$proj" -c Debug --nologo -tl:off -v:minimal
+          done
+
+          if [ "$SUITES" = "all" ] || [ "$SUITES" = "dotnet-new" ]; then
+            echo "=== Packing Microsoft.TemplateSearch.TemplateDiscovery ==="
+            ./.dotnet/dotnet pack src/TemplateEngine/Tools/Microsoft.TemplateSearch.TemplateDiscovery/Microsoft.TemplateSearch.TemplateDiscovery.csproj \
+              -c Debug --nologo -tl:off -v:minimal
+            dn_dll=$(./.dotnet/dotnet msbuild test/dotnet-new.IntegrationTests/dotnet-new.IntegrationTests.csproj -nologo -getProperty:TargetPath -p:Configuration=Debug | tr -d '\r')
+            dn_dir="$(dirname "$dn_dll")"
+            cp -v artifacts/tmp/Debug/testing/testpackages/Microsoft.TemplateSearch.TemplateDiscovery.*.nupkg "$dn_dir/" || true
+          fi
+
+          # Stage compiled test output directories relative to artifacts/
+          for proj in "${PROJECTS[@]}"; do
+            dll=$(./.dotnet/dotnet msbuild "$proj" -nologo -getProperty:TargetPath -p:Configuration=Debug | tr -d '\r')
+            out_dir="$(dirname "$dll")"
+            rel_dir="${out_dir#$PWD/artifacts/}"
+            echo "Staging artifacts/$rel_dir (dll=$dll)"
+            mkdir -p "$stage_dir/$(dirname "$rel_dir")"
+            cp -a "$out_dir" "$stage_dir/$rel_dir"
+          done
+
+          if [ -d "artifacts/tmp/Debug/testing/testpackages" ] && [ -n "$(ls -A artifacts/tmp/Debug/testing/testpackages 2>/dev/null || true)" ]; then
+            mkdir -p "$stage_dir/tmp/Debug/testing"
+            cp -a artifacts/tmp/Debug/testing/testpackages "$stage_dir/tmp/Debug/testing/"
+          fi
+
+          tar -C "$stage_dir" -cf - . | zstd -T0 -3 -q -f -o "$RUNNER_TEMP/test-bins.tar.zst"
+          ls -lh "$RUNNER_TEMP/test-bins.tar.zst"
+
+          T1=$(date +%s%3N)
+          echo "Build + pack test bins elapsed: $(( (T1 - T0) / 1000 )).$(printf '%03d' $(( (T1 - T0) % 1000 )))s"
+
+      - name: Upload compiled test binaries for shards
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiled-test-bins
+          path: ${{ runner.temp }}/test-bins.tar.zst
+          retention-days: 1
+
+      - name: Generate and verify 100%-complete shard plans
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/PrepareOfflineTestNuGet.sh init-test-root \
+            --repo-root "$PWD" \
+            --config Debug \
+            --mode stock \
+            --preserve-testing
+          MODE="${{ steps.cfg.outputs.mode }}"
+          SUITES="${{ steps.cfg.outputs.suites }}"
+          DUR_FILE=""
+          if [ -f "eng/ci/megasuite-class-durations.json" ]; then
+            DUR_FILE="eng/ci/megasuite-class-durations.json"
+          fi
+
+          PLAN_MODE="stock"
+          if [ "$MODE" = "offline" ]; then
+            PLAN_MODE="offline"
+          fi
+
+          mkdir -p "$RUNNER_TEMP/plans"
+          plan_files=()
+
+          if [ "$SUITES" = "all" ] || [ "$SUITES" = "blazor-swa" ]; then
+            blazor_dll=$(./.dotnet/dotnet msbuild test/Microsoft.NET.Sdk.BlazorWebAssembly.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.Tests.csproj -nologo -getProperty:TargetPath -p:Configuration=Debug | tr -d '\r')
+            python3 scripts/ShardTests.py plan \
+              --dotnet "$PWD/.dotnet/dotnet" \
+              --assembly "$blazor_dll" \
+              --repo-root "$PWD" \
+              --suite "BlazorWebAssembly.Tests" \
+              --shards "${{ steps.cfg.outputs.blazor_shards }}" \
+              --mode "$PLAN_MODE" \
+              --durations "$DUR_FILE" \
+              --split-classes "WasmPublishIntegrationTest,WasmBuildIntegrationTest" \
+              --out "$RUNNER_TEMP/plans/blazor.json"
+            plan_files+=("$RUNNER_TEMP/plans/blazor.json")
+
+            swa_dll=$(./.dotnet/dotnet msbuild test/Microsoft.NET.Sdk.StaticWebAssets.Tests/Microsoft.NET.Sdk.StaticWebAssets.Tests.csproj -nologo -getProperty:TargetPath -p:Configuration=Debug | tr -d '\r')
+            python3 scripts/ShardTests.py plan \
+              --dotnet "$PWD/.dotnet/dotnet" \
+              --assembly "$swa_dll" \
+              --repo-root "$PWD" \
+              --suite "StaticWebAssets.Tests" \
+              --shards "${{ steps.cfg.outputs.swa_shards }}" \
+              --mode "$PLAN_MODE" \
+              --durations "$DUR_FILE" \
+              --node-classes "TypeScriptIntegrationTest" \
+              --out "$RUNNER_TEMP/plans/swa.json"
+            plan_files+=("$RUNNER_TEMP/plans/swa.json")
+          fi
+
+          if [ "$SUITES" = "all" ] || [ "$SUITES" = "dotnet-new" ]; then
+            dn_dll=$(./.dotnet/dotnet msbuild test/dotnet-new.IntegrationTests/dotnet-new.IntegrationTests.csproj -nologo -getProperty:TargetPath -p:Configuration=Debug | tr -d '\r')
+            python3 scripts/ShardTests.py plan \
+              --dotnet "$PWD/.dotnet/dotnet" \
+              --assembly "$dn_dll" \
+              --repo-root "$PWD" \
+              --suite "dotnet-new.IntegrationTests" \
+              --shards "${{ steps.cfg.outputs.dotnet_new_shards }}" \
+              --mode "$PLAN_MODE" \
+              --durations "$DUR_FILE" \
+              --split-classes "CommonTemplatesTests" \
+              --online-classes "DotnetNewInstallTests,DotnetNewUpdateTests,DotnetNewDetailsTest,DotnetNewUninstallTests,TemplateDiscoveryTests,DotnetNewListTests" \
+              --out "$RUNNER_TEMP/plans/dotnet-new.json"
+            plan_files+=("$RUNNER_TEMP/plans/dotnet-new.json")
+          fi
+
+          if [ "$SUITES" = "dotnet-tests" ]; then
+            dt_dll=$(./.dotnet/dotnet msbuild test/dotnet.Tests/dotnet.Tests.csproj -nologo -getProperty:TargetPath -p:Configuration=Debug | tr -d '\r')
+            python3 scripts/ShardTests.py plan \
+              --dotnet "$PWD/.dotnet/dotnet" \
+              --assembly "$dt_dll" \
+              --repo-root "$PWD" \
+              --suite "dotnet.Tests" \
+              --shards "${{ steps.cfg.outputs.dotnet_tests_shards }}" \
+              --mode "$PLAN_MODE" \
+              --durations "$DUR_FILE" \
+              --split-classes "GivenDotnetTestBuildsAndRunsTests" \
+              --out "$RUNNER_TEMP/plans/dotnet-tests.json"
+            plan_files+=("$RUNNER_TEMP/plans/dotnet-tests.json")
+          fi
+
+          MATRIX_JSON=$(python3 - "${plan_files[@]}" <<'PY'
+          import json, sys
+          all_shards = []
+          for pf in sys.argv[1:]:
+              with open(pf, "r", encoding="utf-8") as f:
+                  doc = json.load(f)
+              all_shards.extend(doc["shards"])
+          # Keep matrix payload compact; store full filters in a plan artifact read by each shard
+          compact = [
+              {
+                  "label": s["label"],
+                  "suite": s["suite"],
+                  "assembly": s["assembly"],
+                  "nuget_mode": s["nuget_mode"],
+                  "needs_node": s["needs_node"],
+                  "expected_tests": s["expected_tests"],
+              }
+              for s in all_shards
+          ]
+          print(json.dumps({"include": compact}, separators=(",", ":")))
+          PY
+          )
+          echo "matrix=$MATRIX_JSON" >> "$GITHUB_OUTPUT"
+          echo "Total shards in matrix: $(echo "$MATRIX_JSON" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["include"]))')"
+
+      - name: Upload shard plans
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-plans
+          path: ${{ runner.temp }}/plans/*.json
+          retention-days: 1
+
+  run-shard:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: ghcr.io/lbussell/dotnet-sdk-ci-base:exp3
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Node.js (only when shard contains TypeScriptIntegrationTest)
+        if: matrix.needs_node == true
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install zstd + oras and link pre-baked SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends zstd >/dev/null
+          if [ "${{ needs.prepare.outputs.mode }}" = "offline" ]; then
+            curl -fsSL https://github.com/oras-project/oras/releases/download/v1.2.2/oras_1.2.2_linux_amd64.tar.gz \
+              | tar -xz -C /usr/local/bin oras
+          fi
+          ln -s /opt/sdk-cache/dotnet "$PWD/.dotnet"
+          ln -s /opt/sdk-cache/artifacts "$PWD/artifacts"
+          chmod +x scripts/PrepareOfflineTestNuGet.sh scripts/ShardTests.py
+
+      - name: Download compiled test binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: compiled-test-bins
+          path: ${{ runner.temp }}/dl/compiled-test-bins
+
+      - name: Download shard plans
+        uses: actions/download-artifact@v4
+        with:
+          name: shard-plans
+          path: ${{ runner.temp }}/dl/shard-plans
+
+      - name: Unpack test binaries and restore frozen NuGet cache (if offline)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Extract directly into /opt/sdk-cache/artifacts so the workspace ./artifacts symlink stays intact
+          zstd -d -T0 -q -c "$RUNNER_TEMP/dl/compiled-test-bins/test-bins.tar.zst" | tar -C /opt/sdk-cache/artifacts -xf -
+
+          MODE="${{ needs.prepare.outputs.mode }}"
+          CACHE_TAG="${{ needs.prepare.outputs.cache_tag }}"
+          rm -rf artifacts/.nuget/packages
+          mkdir -p artifacts/.nuget/packages
+
+          if [ "$MODE" = "offline" ]; then
+            echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
+            T0=$(date +%s%3N)
+            mkdir -p "$RUNNER_TEMP/oras-pull"
+            oras pull "${GHCR_NUGET_REPO}:${CACHE_TAG}" -o "$RUNNER_TEMP/oras-pull"
+            T1=$(date +%s%3N)
+            echo "[oras-pull] elapsed=$(( (T1 - T0) / 1000 )).$(printf '%03d' $(( (T1 - T0) % 1000 )))s"
+            ./scripts/PrepareOfflineTestNuGet.sh unpack \
+              --archive "$RUNNER_TEMP/oras-pull/frozen-test-nuget.tar.zst" \
+              --dest-dir "$PWD/artifacts/.nuget/packages"
+          fi
+
+          PROPS_ARGS=()
+          if [ "${{ matrix.suite }}" = "dotnet-new.IntegrationTests" ]; then
+            PROPS_ARGS=(--props-file "$PWD/test/dotnet-new.IntegrationTests/TestDirectoryBuildFiles/Directory.Build.props")
+          fi
+
+          ./scripts/PrepareOfflineTestNuGet.sh init-test-root \
+            --repo-root "$PWD" \
+            --config Debug \
+            --mode "${{ matrix.nuget_mode }}" \
+            "${PROPS_ARGS[@]}"
+
+          echo "--- Generated NuGet.config (${{ matrix.nuget_mode }}) ---"
+          cat artifacts/tmp/Debug/testing/NuGet.config
+
+      - name: Execute sharded tests
+        id: exec-tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          LABEL="${{ matrix.label }}"
+          SUITE="${{ matrix.suite }}"
+          DLL="$PWD/${{ matrix.assembly }}"
+          RESULTS_DIR="$RUNNER_TEMP/results/$LABEL"
+          mkdir -p "$RESULTS_DIR"
+
+          FILTER=$(python3 - "$RUNNER_TEMP/dl/shard-plans" "$LABEL" <<'PY'
+          import glob, json, sys
+          for path in sorted(glob.glob(f"{sys.argv[1]}/*.json")):
+              with open(path, "r", encoding="utf-8") as f:
+                  doc = json.load(f)
+              for s in doc["shards"]:
+                  if s["label"] == sys.argv[2]:
+                      print(s["filter"])
+                      sys.exit(0)
+          raise SystemExit(f"Shard label {sys.argv[2]} not found")
+          PY
+          )
+
+          echo "=== Running $LABEL (suite=$SUITE, nuget=${{ matrix.nuget_mode }}, expected=${{ matrix.expected_tests }}) ==="
+          echo "Filter length: ${#FILTER}"
+
+          http_cache="$RUNNER_TEMP/nuget-http-$LABEL"
+          plugins_cache="$RUNNER_TEMP/nuget-plugins-$LABEL"
+          scratch_dir="$RUNNER_TEMP/nuget-scratch-$LABEL"
+          cli_home="$RUNNER_TEMP/cli-home-$LABEL"
+          mkdir -p "$http_cache" "$plugins_cache" "$scratch_dir" "$cli_home"
+
+          start_ms=$(date +%s%3N)
+          set +e
+          NUGET_HTTP_CACHE_PATH="$http_cache" \
+          NUGET_PLUGINS_CACHE_PATH="$plugins_cache" \
+          NUGET_SCRATCH="$scratch_dir" \
+          DOTNET_CLI_HOME="$cli_home" \
+          ./.dotnet/dotnet exec "$DLL" \
+            --filter "$FILTER" \
+            --ignore-exit-code 8 \
+            --report-trx \
+            --report-trx-filename "$LABEL.trx" \
+            --results-directory "$RESULTS_DIR" \
+            > "$RESULTS_DIR/stdout.log" 2>&1
+          rc=$?
+          set -e
+          end_ms=$(date +%s%3N)
+          elapsed_ms=$((end_ms - start_ms))
+          wall_s=$(python3 -c "print(round($elapsed_ms / 1000.0, 2))")
+
+          cat > "$RESULTS_DIR/$LABEL.meta.json" <<EOF
+          {
+            "label": "$LABEL",
+            "suite": "$SUITE",
+            "nuget_mode": "${{ matrix.nuget_mode }}",
+            "expected_tests": ${{ matrix.expected_tests }},
+            "wall_s": $wall_s,
+            "exit_code": $rc
+          }
+          EOF
+
+          echo "Exit code: $rc | Wall-clock: ${wall_s}s"
+          # Count any binlogs generated under artifacts/tmp/Debug/testing to prove binlogs=0!
+          binlog_count=$(find artifacts/tmp/Debug/testing -name '*.binlog' 2>/dev/null | wc -l)
+          echo "Generated .binlog count under testing/: $binlog_count"
+
+          if [ -f "$RESULTS_DIR/$LABEL.trx" ]; then
+            python3 scripts/ShardTests.py parse-trx "$RESULTS_DIR/$LABEL.trx"
+          else
+            echo "WARNING: TRX file not generated!"
+          fi
+          echo "--- Tail of stdout ($LABEL) ---"
+          tail -n 60 "$RESULTS_DIR/stdout.log" || true
+
+          echo "test_rc=$rc" >> "$GITHUB_OUTPUT"
+
+      - name: Capture restored NuGet packages (bake mode)
+        if: always() && needs.prepare.outputs.mode == 'bake'
+        shell: bash
+        run: |
+          set -euo pipefail
+          LABEL="${{ matrix.label }}"
+          cap_dir="$RUNNER_TEMP/captured-pkgs/$LABEL"
+          ./scripts/PrepareOfflineTestNuGet.sh capture \
+            --repo-root "$PWD" \
+            --config Debug \
+            --out-dir "$cap_dir"
+          ./scripts/PrepareOfflineTestNuGet.sh pack \
+            --src-dir "$cap_dir" \
+            --archive "$RUNNER_TEMP/shard-pkgs-$LABEL.tar.zst" \
+            --level 1
+
+      - name: Upload shard TRX + logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trx-${{ matrix.label }}
+          path: ${{ runner.temp }}/results/${{ matrix.label }}/*
+          retention-days: 1
+
+      - name: Upload shard NuGet packages (bake mode)
+        if: always() && needs.prepare.outputs.mode == 'bake'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-pkgs-${{ matrix.label }}
+          path: ${{ runner.temp }}/shard-pkgs-${{ matrix.label }}.tar.zst
+          retention-days: 1
+
+      - name: Fail job if tests failed
+        if: steps.exec-tests.outputs.test_rc != '0'
+        shell: bash
+        run: |
+          echo "::error::Shard ${{ matrix.label }} failed with exit code ${{ steps.exec-tests.outputs.test_rc }}"
+          exit "${{ steps.exec-tests.outputs.test_rc }}"
+
+  finalize:
+    needs: [prepare, run-shard]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install zstd and oras
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zstd >/dev/null
+          curl -fsSL https://github.com/oras-project/oras/releases/download/v1.2.2/oras_1.2.2_linux_amd64.tar.gz \
+            | sudo tar -xz -C /usr/local/bin oras
+          chmod +x scripts/PrepareOfflineTestNuGet.sh scripts/ShardTests.py
+
+      - name: Download all TRX results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "trx-*"
+          path: ${{ runner.temp }}/all-trx
+
+      - name: Harvest per-class & per-method TRX durations
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/ShardTests.py parse-trx \
+            "$RUNNER_TEMP/all-trx/**/*.trx" \
+            --out "$RUNNER_TEMP/megasuite-class-durations.json"
+
+      - name: Upload harvested class-durations JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: megasuite-class-durations
+          path: ${{ runner.temp }}/megasuite-class-durations.json
+          retention-days: 7
+
+      - name: Merge & publish unified frozen offline test NuGet cache to GHCR (bake mode)
+        if: needs.prepare.outputs.mode == 'bake'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CACHE_TAG="${{ needs.prepare.outputs.cache_tag }}"
+          echo "=== Downloading shard package archives ==="
+
+      - name: Download shard NuGet archives (bake mode)
+        if: needs.prepare.outputs.mode == 'bake'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "shard-pkgs-*"
+          path: ${{ runner.temp }}/shard-pkgs
+
+      - name: Merge, pack, and push frozen cache via ORAS (bake mode)
+        if: needs.prepare.outputs.mode == 'bake'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CACHE_TAG="${{ needs.prepare.outputs.cache_tag }}"
+          mkdir -p "$RUNNER_TEMP/unpacked-shards" "$RUNNER_TEMP/merged-nuget"
+          src_dirs=()
+          for zst in "$RUNNER_TEMP"/shard-pkgs/*/*.tar.zst; do
+            [ -f "$zst" ] || continue
+            name=$(basename "$zst" .tar.zst)
+            dest="$RUNNER_TEMP/unpacked-shards/$name"
+            ./scripts/PrepareOfflineTestNuGet.sh unpack --archive "$zst" --dest-dir "$dest"
+            src_dirs+=("$dest")
+          done
+
+          ./scripts/PrepareOfflineTestNuGet.sh merge \
+            --dest-dir "$RUNNER_TEMP/merged-nuget" \
+            "${src_dirs[@]}"
+
+          mkdir -p "$RUNNER_TEMP/oras-push"
+          ./scripts/PrepareOfflineTestNuGet.sh pack \
+            --src-dir "$RUNNER_TEMP/merged-nuget" \
+            --archive "$RUNNER_TEMP/oras-push/frozen-test-nuget.tar.zst" \
+            --level 3
+
+          echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
+          T0=$(date +%s%3N)
+          (cd "$RUNNER_TEMP/oras-push" && oras push "${GHCR_NUGET_REPO}:${CACHE_TAG}" \
+            "frozen-test-nuget.tar.zst:application/vnd.dotnet.sdk.test-nuget-cache.tar.zst")
+          T1=$(date +%s%3N)
+          echo "[oras-push] pushed ${GHCR_NUGET_REPO}:${CACHE_TAG} in $(( (T1 - T0) / 1000 )).$(printf '%03d' $(( (T1 - T0) % 1000 )))s"

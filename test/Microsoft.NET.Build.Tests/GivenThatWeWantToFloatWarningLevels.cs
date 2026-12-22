@@ -88,7 +88,7 @@ namespace Microsoft.NET.Build.Tests
             };
             testProject.AdditionalProperties.Add("WarningLevel", warningLevel?.ToString());
             var testAsset = TestAssetsManager
-                .CreateTestProject(testProject, identifier: "customWarningLevelConsoleApp");
+                .CreateTestProject(testProject, identifier: $"customWarningLevelConsoleApp_{warningLevel?.ToString() ?? "null"}");
 
             var buildCommand = new GetValuesCommand(
                 Log,
@@ -432,7 +432,7 @@ namespace Microsoft.NET.Build.Tests
             testProject.AdditionalProperties.Add("CodeAnalysisTreatWarningsAsErrors", codeAnalysisTreatWarningsAsErrors);
 
             var testAsset = TestAssetsManager
-                .CreateTestProject(testProject, identifier: "analysisLevelPreviewConsoleApp" + ToolsetInfo.CurrentTargetFramework + analysisLevel + category);
+                .CreateTestProject(testProject, identifier: $"analysisLevelPreviewConsoleApp_{ToolsetInfo.CurrentTargetFramework}_{analysisLevel}_{analysisMode}_{codeAnalysisTreatWarningsAsErrors}_{category}");
 
             var buildCommand = new GetValuesCommand(
                 Log,
