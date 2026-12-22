@@ -12,7 +12,7 @@ env:
   DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: 0
   DOTNET_INSTALL_TEST_RUNTIMES: false
   TEST_PROJECT: test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj
-  TEST_FILTER: "FullyQualifiedName~GivenThatWeWantToBuildALibrary|FullyQualifiedName~GivenThatWeWantToControlGeneratedAssemblyInfo|FullyQualifiedName~GivenThatWeWantToFloatWarningLevels"
+  TEST_FILTER: "FullyQualifiedName~GivenThatWeWantToBuildALibrary.|FullyQualifiedName~GivenThatWeWantToFloatWarningLevels."
 
 jobs:
   benchmark:
@@ -265,10 +265,14 @@ jobs:
                   c['ends'].append(en)
 
           print(f"[{label}] Per-class timing:")
+          total_sum_dur = 0.0
           for cls, c in sorted(by_class.items()):
               span = (max(c['ends']) - min(c['starts'])).total_seconds() if c['starts'] and c['ends'] else 0.0
               eff = c['sum_dur'] / span if span > 0 else 0.0
+              total_sum_dur += c['sum_dur']
               print(f"  {cls}: total={c['count']} pass={c['passed']} fail={c['failed']} span={span:.2f}s sum_dur={c['sum_dur']:.2f}s eff_parallelism={eff:.2f}x")
+          overall_eff = total_sum_dur / (elapsed_ms / 1000.0) if elapsed_ms > 0 else 0.0
+          print(f"[{label}] Overall: sum_dur={total_sum_dur:.2f}s wall={elapsed_ms/1000:.2f}s overall_parallelism={overall_eff:.2f}x")
 
           if failures:
               print(f"[{label}] FAILURES ({len(failures)}):")
@@ -294,6 +298,8 @@ jobs:
             "stock" \
             "cold"
           source "$RUNNER_TEMP/bench-results/baseline-cold/meta.env"
+          echo "Top 15 largest package folders in artifacts/.nuget/packages:"
+          du -sh artifacts/.nuget/packages/* 2>/dev/null | sort -hr | head -n 15 || true
           if [ "$exit_code" -ne 0 ]; then
             echo "::error::Baseline tests failed with exit code $exit_code"
             exit "$exit_code"
