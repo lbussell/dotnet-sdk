@@ -40,7 +40,7 @@ jobs:
   # LINUX x64: Dual GHCR OCI images (build-base + pre-chowned slim test-base)
   # ============================================================================
   bake-linux:
-    if: ${{ contains(inputs.platforms || 'linux,windows,macos', 'linux') }}
+    if: ${{ contains(inputs.platforms || 'macos', 'linux') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -459,7 +459,7 @@ jobs:
   # WINDOWS x64 + FullFramework: ORAS on ghcr.io (:deps, :build, :test-base)
   # ============================================================================
   bake-windows:
-    if: ${{ contains(inputs.platforms || 'linux,macos', 'windows') }}
+    if: ${{ contains(inputs.platforms || 'macos', 'windows') }}
     runs-on: windows-2025-vs2026
     timeout-minutes: 30
     env:
@@ -756,7 +756,7 @@ jobs:
   bake-macos:
     if: ${{ contains(inputs.platforms || 'linux,windows,macos', 'macos') }}
     runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       ORAS_REPO: ghcr.io/${{ github.repository_owner }}/dotnet-sdk-pr-macos
       ORAS_TAG: base-${{ inputs.tag || 'main' }}
@@ -910,26 +910,24 @@ jobs:
           PACK_DIR="$RUNNER_TEMP/macos-packs"
           mkdir -p "$PACK_DIR"
 
-          # Pack RO APFS deps DMG + native APFS PAX build tar in parallel
-          (
-            hdiutil create -fs APFS -format UDRO -volname pr-deps -srcfolder "$GITHUB_WORKSPACE/.v2-deps" "$PACK_DIR/macos-deps.dmg"
-            zstd -T0 -3 -f -o "$PACK_DIR/macos-deps.dmg.zst" "$PACK_DIR/macos-deps.dmg"
-            rm -f "$PACK_DIR/macos-deps.dmg"
-          ) &
-          PID1=$!
+          # Pack sequentially to avoid APFS I/O + RAM thrashing on 14 GB Intel runner; zstd -1 --long=28 is 5-10x faster
+          T_PACK=$(date +%s)
+          hdiutil create -fs APFS -format UDRO -volname pr-deps -srcfolder "$GITHUB_WORKSPACE/.v2-deps" "$PACK_DIR/macos-deps.dmg"
+          zstd -T0 -1 -f -o "$PACK_DIR/macos-deps.dmg.zst" "$PACK_DIR/macos-deps.dmg"
+          rm -f "$PACK_DIR/macos-deps.dmg"
+          echo "Packed macos-deps.dmg.zst in $(($(date +%s) - T_PACK))s"
 
-          (
-            COPYFILE_DISABLE=1 tar --format=pax --no-xattrs --no-mac-metadata -cf - -C "$GITHUB_WORKSPACE" artifacts \
-              | zstd -T0 -3 --long=30 -f -o "$PACK_DIR/macos-build.tar.zst"
-          ) &
-          PID2=$!
-
-          wait "$PID1" "$PID2"
+          T_TAR=$(date +%s)
+          COPYFILE_DISABLE=1 tar --format=pax --no-xattrs --no-mac-metadata -cf - -C "$GITHUB_WORKSPACE" artifacts \
+            | zstd -T0 -1 --long=28 -f -o "$PACK_DIR/macos-build.tar.zst"
+          echo "Packed macos-build.tar.zst in $(($(date +%s) - T_TAR))s"
           ls -lh "$PACK_DIR"
 
           echo "$GH_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           cd "$PACK_DIR"
+          T_PUSH=$(date +%s)
           oras push "${ORAS_REPO}:${ORAS_TAG}" \
             --artifact-type "application/vnd.dotnet.sdk.pr-base" \
             macos-deps.dmg.zst:application/vnd.dotnet.sdk.dmg+zstd \
             macos-build.tar.zst:application/vnd.dotnet.sdk.layer.tar+zstd
+          echo "Pushed macOS ORAS base in $(($(date +%s) - T_PUSH))s"

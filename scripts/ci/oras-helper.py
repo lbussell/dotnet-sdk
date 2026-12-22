@@ -62,6 +62,7 @@ def main() -> int:
     ap.add_argument("--tags", nargs="+", required=True)
     ap.add_argument("--target-dir", default=".")
     ap.add_argument("--dmg-dir", default=None, help="Directory to write any .dmg.zst blobs instead of untarring")
+    ap.add_argument("--skip-dmg", action="store_true", help="Skip .dmg.zst blobs (e.g. macOS test shards)")
     ap.add_argument("--long-window", type=int, default=29)
     args = ap.parse_args()
 
@@ -74,6 +75,8 @@ def main() -> int:
         manifest = json.loads(raw)
         for layer in manifest.get("layers", []):
             title = layer.get("annotations", {}).get("org.opencontainers.image.title", layer["digest"][:12])
+            if args.skip_dmg and title.endswith(".dmg.zst"):
+                continue
             size = int(layer.get("size", 0))
             total_bytes += size
             out_file = None

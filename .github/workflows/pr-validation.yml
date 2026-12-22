@@ -27,9 +27,13 @@ on:
         required: false
         default: "16"
       max_win_shards:
-        description: "Max Windows fan-out shards (default: 6)"
+        description: "Max Windows fan-out shards (default: 12)"
         required: false
-        default: "6"
+        default: "12"
+      max_macos_shards:
+        description: "Max macOS fan-out shards (default: 5 on Free tier; 16 on org/Enterprise)"
+        required: false
+        default: "5"
       macos_runner:
         description: "macOS runner label (macos-15-intel on Free tier; macos-26 on org/Enterprise)"
         required: false
@@ -72,6 +76,8 @@ jobs:
       win_matrix: ${{ steps.select.outputs.win_matrix }}
       run_fullfx: ${{ steps.select.outputs.run_fullfx }}
       run_macos: ${{ steps.select.outputs.run_macos }}
+      macos_fanout: ${{ steps.select.outputs.macos_fanout }}
+      macos_matrix: ${{ steps.select.outputs.macos_matrix }}
       skip_archive_tests: ${{ steps.select.outputs.skip_archive_tests }}
     steps:
       - name: Checkout repository
@@ -88,7 +94,8 @@ jobs:
           INPUT_BASE_REF: ${{ inputs.base_ref }}
           PLATFORMS: ${{ inputs.platforms || 'linux,windows,macos' }}
           MAX_LINUX_SHARDS: ${{ inputs.max_linux_shards || '16' }}
-          MAX_WIN_SHARDS: ${{ inputs.max_win_shards || '6' }}
+          MAX_WIN_SHARDS: ${{ inputs.max_win_shards || '12' }}
+          MAX_MACOS_SHARDS: ${{ inputs.max_macos_shards || '5' }}
         run: |
           set -euo pipefail
           BASE_REF="HEAD~1"
@@ -122,18 +129,18 @@ jobs:
               --repo-root "$GITHUB_WORKSPACE" \
               --selection-json /tmp/pr-plans/selection.json \
               --os windows --arch x64 \
-              --target-shard-seconds 100 \
+              --target-shard-seconds 95 \
               --max-shards "$MAX_WIN_SHARDS" \
-              --in-place-threshold-seconds 120 \
+              --in-place-threshold-seconds 150 \
               --output-json /tmp/pr-plans/plan-windows.json
 
             dotnet run "$GITHUB_WORKSPACE/scripts/PlanTestShards.cs" -- \
               --repo-root "$GITHUB_WORKSPACE" \
               --selection-json /tmp/pr-plans/selection.json \
               --os macos --arch x64 \
-              --target-shard-seconds 150 \
-              --max-shards 4 \
-              --in-place-threshold-seconds 300 \
+              --target-shard-seconds 120 \
+              --max-shards "$MAX_MACOS_SHARDS" \
+              --in-place-threshold-seconds 220 \
               --output-json /tmp/pr-plans/plan-macos.json
           )
 
@@ -186,12 +193,14 @@ jobs:
               f.write(f"win_matrix={slim_matrix(pwin)}\n")
               f.write(f"run_fullfx={'true' if run_fullfx else 'false'}\n")
               f.write(f"run_macos={'true' if run_macos else 'false'}\n")
+              f.write(f"macos_fanout={'true' if (run_macos and pmac.get('fanout')) else 'false'}\n")
+              f.write(f"macos_matrix={slim_matrix(pmac)}\n")
               f.write(f"skip_archive_tests={'true' if skip_archives else 'false'}\n")
 
           print(f"Plan: affected={len(affected)}, redist={req_redist}, fallbackAll={sel.get('fallbackAll')}")
           print(f"  Linux:   run={run_linux}, fanout={plin.get('fanout')}, shards={plin.get('shardCount')}, estMax={plin.get('estimatedMaxShardSeconds')}s")
           print(f"  Windows: run={run_windows}, fanout={pwin.get('fanout')}, shards={pwin.get('shardCount')}, fullFx={run_fullfx}, estMax={pwin.get('estimatedMaxShardSeconds')}s")
-          print(f"  macOS:   run={run_macos}, projects={len(pmac.get('eligibleProjects', []))}, estTotal={pmac.get('estimatedTotalSeconds')}s")
+          print(f"  macOS:   run={run_macos}, fanout={pmac.get('fanout')}, shards={pmac.get('shardCount')}, estMax={pmac.get('estimatedMaxShardSeconds')}s")
           PY
 
       - name: Upload PR plan artifact
@@ -319,6 +328,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          chown -R ubuntu:ubuntu "/opt/sdk-cache/artifacts/bin/redist/${BUILD_CONFIG}/dotnet" /opt/test-nuget
+          chown ubuntu:ubuntu "$PWD/test" 2>/dev/null || true
           EXTRA=()
           if [ "${{ needs.plan.outputs.skip_archive_tests }}" = "true" ]; then
             EXTRA+=(--skip-archive-tests)
@@ -498,6 +509,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Windows incremental build failed ($LASTEXITCODE)" }
           & "$env:GITHUB_WORKSPACE\.dotnet\dotnet.exe" build-server shutdown | Out-Null
           Write-Host ("Incremental Windows MSBuild elapsed: {0:N1}s" -f $sw.Elapsed.TotalSeconds)
+
+      - name: Verify MTP --list-tests bijection on Windows (zero missing tests gate)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts\ci\verify-bijection.py `
+            --plan-json "$env:RUNNER_TEMP\pr-plans\plan-windows.json" `
+            --test-dlls-json "artifacts\.pr-test-dlls.json" `
+            --base-root "$env:GITHUB_WORKSPACE" `
+            --dotnet-exe "$env:GITHUB_WORKSPACE\artifacts\bin\redist\$env:BUILD_CONFIG\dotnet\dotnet.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Windows bijection check failed" }
 
       - name: Pack tiny pr-delta-win.tar.zst (when fan-out OR FullFramework job needed)
         if: needs.plan.outputs.win_fanout == 'true' || needs.plan.outputs.run_fullfx == 'true'
@@ -842,7 +864,41 @@ jobs:
           "$GITHUB_WORKSPACE/.dotnet/dotnet" build-server shutdown || true
           echo "Incremental macOS MSBuild elapsed: $(($(date +%s) - T0))s"
 
-      - name: Run affected macOS tests + isolated SDK smoke test
+      - name: Verify MTP --list-tests bijection on macOS (zero missing tests gate)
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/verify-bijection.py \
+            --plan-json "$RUNNER_TEMP/pr-plans/plan-macos.json" \
+            --test-dlls-json "$GITHUB_WORKSPACE/artifacts/.pr-test-dlls.json" \
+            --base-root "$GITHUB_WORKSPACE" \
+            --dotnet-exe "$GITHUB_WORKSPACE/artifacts/bin/redist/${BUILD_CONFIG}/dotnet/dotnet"
+
+      - name: Pack tiny pr-delta-macos.tar.zst (fan-out mode)
+        if: needs.plan.outputs.macos_fanout == 'true'
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/compute-delta.py \
+            --mode pack \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --config "$BUILD_CONFIG" \
+            --manifest "$GITHUB_WORKSPACE/artifacts/.pr-base-manifest.json" \
+            --extra-file "$RUNNER_TEMP/pr-plans/plan-macos.json=plan-macos.json" \
+            --extra-file "$GITHUB_WORKSPACE/artifacts/.pr-test-dlls.json=test-dlls.json" \
+            --extra-file "$GITHUB_WORKSPACE/scripts/ci/run-shard.py=run-shard.py" \
+            --extra-file "$GITHUB_WORKSPACE/scripts/ci/oras-helper.py=oras-helper.py" \
+            --out "$RUNNER_TEMP/pr-delta-macos/pr-delta.tar.zst"
+
+      - name: Upload pr-delta-macos artifact
+        if: needs.plan.outputs.macos_fanout == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-delta-macos
+          path: ${{ runner.temp }}/pr-delta-macos/pr-delta.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+      - name: Run affected macOS tests IN-PLACE (fast path)
+        if: needs.plan.outputs.macos_fanout == 'false'
         run: |
           set -euo pipefail
           EXTRA=()
@@ -861,15 +917,15 @@ jobs:
             --test-nuget-dir "$RUNNER_TEMP/test-nuget-mac" \
             --fallback-nuget-source "$GITHUB_WORKSPACE/.v2-deps/packages" \
             --results-dir "$RUNNER_TEMP/trx-mac" \
-            --summary-out "$RUNNER_TEMP/summaries/macos.json" \
+            --summary-out "$RUNNER_TEMP/summaries/macos-inplace.json" \
             --in-place "${EXTRA[@]}"
 
-      - name: Upload macOS summary
-        if: always()
+      - name: Upload macOS in-place summary
+        if: always() && needs.plan.outputs.macos_fanout == 'false'
         uses: actions/upload-artifact@v4
         with:
-          name: summary-macos
-          path: ${{ runner.temp }}/summaries/macos.json
+          name: summary-macos-inplace
+          path: ${{ runner.temp }}/summaries/macos-inplace.json
           retention-days: 1
           if-no-files-found: ignore
 
@@ -877,11 +933,79 @@ jobs:
         if: always()
         run: hdiutil detach -force "$GITHUB_WORKSPACE/.v2-deps" 2>/dev/null || true
 
+  macos-test:
+    needs: [plan, macos-validate]
+    if: needs.plan.outputs.macos_fanout == 'true'
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.macos_matrix) }}
+    env:
+      ORAS_REPO: ghcr.io/${{ github.repository_owner }}/dotnet-sdk-pr-macos
+    steps:
+      - name: Download pr-delta-macos artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-delta-macos
+          path: ${{ runner.temp }}/pr-delta
+
+      - name: Stream macos-build.tar.zst (skipping 728 MB deps DMG!), overlay delta, run shard (ZERO checkout)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          BASE="$RUNNER_TEMP/sdk-mac"
+          mkdir -p "$BASE" "$RUNNER_TEMP/oras-bin" "$RUNNER_TEMP/test-nuget-mac"
+          ARCH=$(uname -m)
+          ORAS_ARCH=$([ "$ARCH" = "arm64" ] && echo "arm64" || echo "amd64")
+          curl -fsSL "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_darwin_${ORAS_ARCH}.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/oras-bin" oras
+          ORAS="$RUNNER_TEMP/oras-bin/oras"
+          echo "$GH_TOKEN" | "$ORAS" login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+          # Extract .delta-meta first to access oras-helper.py
+          zstd -dc "$RUNNER_TEMP/pr-delta/pr-delta.tar.zst" | tar -xpf - -C "$BASE" .delta-meta
+          python3 "$BASE/.delta-meta/oras-helper.py" \
+            --oras "$ORAS" --repo "$ORAS_REPO" \
+            --tags "base-${SNAP_TAG}" \
+            --target-dir "$BASE" \
+            --skip-dmg --long-window 30
+
+          # Overlay full PR delta on top of extracted base artifacts
+          zstd -dc "$RUNNER_TEMP/pr-delta/pr-delta.tar.zst" | tar -xpf - -C "$BASE"
+
+          EXTRA=()
+          if [ "${{ needs.plan.outputs.skip_archive_tests }}" = "true" ]; then
+            EXTRA+=(--skip-archive-tests)
+          fi
+
+          python3 "$BASE/.delta-meta/run-shard.py" \
+            --plan-json "$BASE/.delta-meta/plan-macos.json" \
+            --test-dlls-json "$BASE/.delta-meta/test-dlls.json" \
+            --base-root "$BASE" \
+            --dotnet-root "$BASE/artifacts/bin/redist/${BUILD_CONFIG}/dotnet" \
+            --test-exec-template "$BASE/artifacts/test-exec-files" \
+            --test-exec-dir "$RUNNER_TEMP/sdk-exec-mac" \
+            --test-nuget-dir "$RUNNER_TEMP/test-nuget-mac" \
+            --results-dir "$RUNNER_TEMP/trx-mac" \
+            --summary-out "$RUNNER_TEMP/summaries/macos-${{ matrix.id }}.json" \
+            --shard-id "${{ matrix.id }}" "${EXTRA[@]}"
+
+      - name: Upload macOS shard summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: summary-macos-${{ matrix.id }}
+          path: ${{ runner.temp }}/summaries/macos-${{ matrix.id }}.json
+          retention-days: 1
+          if-no-files-found: ignore
+
   # ============================================================================
   # FINAL GATE & SUMMARY
   # ============================================================================
   summary:
-    needs: [plan, linux-build, linux-test, windows-build, windows-test-core, windows-test-fullfx, macos-validate]
+    needs: [plan, linux-build, linux-test, windows-build, windows-test-core, windows-test-fullfx, macos-validate, macos-test]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -902,6 +1026,7 @@ jobs:
           RES_WIN_CORE: ${{ needs.windows-test-core.result }}
           RES_WIN_FULLFX: ${{ needs.windows-test-fullfx.result }}
           RES_MACOS: ${{ needs.macos-validate.result }}
+          RES_MACOS_TEST: ${{ needs.macos-test.result }}
           SKIP_ALL: ${{ needs.plan.outputs.skip_all }}
         run: |
           set -euo pipefail
@@ -934,7 +1059,7 @@ jobs:
                   sf.write(md)
 
           bad = []
-          for k in ("RES_LINUX_BUILD", "RES_LINUX_TEST", "RES_WIN_BUILD", "RES_WIN_CORE", "RES_WIN_FULLFX", "RES_MACOS"):
+          for k in ("RES_LINUX_BUILD", "RES_LINUX_TEST", "RES_WIN_BUILD", "RES_WIN_CORE", "RES_WIN_FULLFX", "RES_MACOS", "RES_MACOS_TEST"):
               v = os.environ.get(k, "")
               if v not in ("success", "skipped", ""):
                   bad.append(f"{k}={v}")
