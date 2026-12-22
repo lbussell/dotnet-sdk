@@ -16,7 +16,7 @@ env:
   DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: '0'
   DOTNET_SYSTEM_NET_SECURITY_NOREVOCATIONCHECKBYDEFAULT: 'true'
   OPENSSL_ENABLE_SHA1_SIGNATURES: '1'
-  BUILD_CONFIG: 'Debug'
+  BUILD_CONFIG: 'Release'
 
 jobs:
   lean-clean-build:
@@ -165,12 +165,25 @@ jobs:
           INFO_OUT=$("$BUILT_DOTNET" --info)
           echo "$INFO_OUT"
           echo "$INFO_OUT" | grep -F "artifacts/bin/redist/$BUILD_CONFIG/dotnet/sdk/"
-          echo "$INFO_OUT" | grep -F "Experiment:        Exp1-Lean-PR-RunC-FastFlags"
+          echo "$INFO_OUT" | grep -F "Experiment:        Exp1-Lean-PR-RunD-Release"
 
           echo "=== Built SDK new console + run ==="
           "$BUILT_DOTNET" new console --name SmokeApp -o "$SMOKE_DIR/SmokeApp"
           "$BUILT_DOTNET" run --project "$SMOKE_DIR/SmokeApp/SmokeApp.csproj"
           popd >/dev/null
+
+      - name: Run fast CLI unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PWD/.dotnet/dotnet" test \
+            --project test/Microsoft.DotNet.Cli.CoreUtils.Tests/Microsoft.DotNet.Cli.CoreUtils.Tests.csproj \
+            -c "$BUILD_CONFIG" \
+            -p:RepoRoot="$PWD/" \
+            -p:NuGetAudit=false \
+            -p:RunAnalyzers=false \
+            -p:EnforceCodeStyleInBuild=false \
+            -p:EnableXlfLocalization=false
 
       - name: Report sizes and diagnostics
         shell: bash
