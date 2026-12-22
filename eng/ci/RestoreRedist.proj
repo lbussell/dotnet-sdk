@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.Build.Traversal">
+
+  <!--
+    Restores redist.csproj together with the 8 helper projects invoked via nested <MSBuild>
+    calls inside src/Layout/redist/targets/GenerateLayout.targets (which are not declared as
+    <ProjectReference> items on redist.csproj and therefore are not restored by
+    `dotnet restore src/Layout/redist/redist.csproj` alone).
+  -->
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Layout\redist\redist.csproj" />
+    <ProjectReference Include="..\..\src\Layout\redist\tools\tool_fsc.csproj" />
+    <ProjectReference Include="..\..\src\BlazorWasmSdk\Tool\Microsoft.NET.Sdk.BlazorWebAssembly.Tool.csproj" />
+    <ProjectReference Include="..\..\src\StaticWebAssetsSdk\Tool\Microsoft.NET.Sdk.StaticWebAssets.Tool.csproj" />
+    <ProjectReference Include="..\..\src\RazorSdk\Tool\Microsoft.NET.Sdk.Razor.Tool.csproj" />
+    <ProjectReference Include="..\..\src\WebSdk\ProjectSystem\Tasks\Microsoft.NET.Sdk.Web.ProjectSystem.Tasks.csproj" />
+    <ProjectReference Include="..\..\src\WebSdk\Publish\Tasks\Microsoft.NET.Sdk.Publish.Tasks.csproj" />
+    <ProjectReference Include="..\..\src\WebSdk\Web\Tasks\Microsoft.NET.Sdk.Web.Tasks.csproj" />
+    <ProjectReference Include="..\..\src\WebSdk\Worker\Tasks\Microsoft.NET.Sdk.Worker.Tasks.csproj" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,125 @@
+name: Exp V2 Selector & Sharding Verification
+
+on:
+  push:
+    branches:
+      - 'exp/gha-v2-selector-sharding'
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_SESSIONID: gha-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+  DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: '0'
+
+jobs:
+  verify-selector-and-sharder:
+    name: Verify Selector, Sharder & Build Fixes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository (with benchmark PR history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 400
+
+      - name: Bootstrap repo-pinned .NET SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ./eng/common/tools.sh
+          InitializeDotNetCli true
+          ./.dotnet/dotnet --version
+
+      - name: Verify test impact manifest completeness
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./.dotnet/dotnet run scripts/SelectAffectedTests.cs -- --verify-completeness
+
+      - name: Verify RestoreRedist.proj evaluates all 9 redist + helper projects
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=$(./.dotnet/dotnet msbuild eng/ci/RestoreRedist.proj /getItem:ProjectReference /nologo | jq '.Items.ProjectReference | length')
+          echo "RestoreRedist.proj ProjectReference count: $count"
+          test "$count" -eq 9
+
+      - name: Verify selector & sharder across all 6 real dotnet/sdk PR commits + edge cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          {
+            echo "## Exp V2 Selector & Sharder Verification (ubuntu-latest)"
+            echo ""
+            echo "| Commit | PR / Area | Tests | Redist | Fallback | Mode | Shards | Est Total | Est Max Shard |"
+            echo "|---|---|---:|---|---|---|---:|---:|---:|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          verify_pr() {
+            local sha="$1"
+            local label="$2"
+            local sel="$tmp_dir/${sha}.sel.json"
+            local plan="$tmp_dir/${sha}.plan.json"
+
+            ./.dotnet/dotnet run scripts/SelectAffectedTests.cs -- --commit "$sha" --output-json "$sel" --quiet
+            ./.dotnet/dotnet run scripts/PlanTestShards.cs -- --selection-json "$sel" --os linux --output-json "$plan" --quiet
+
+            local tests redist fallback fanout shards est_total est_max mode
+            tests=$(jq '.affectedTestProjects | length' "$sel")
+            redist=$(jq -r '.requiresRedistBuild' "$sel")
+            fallback=$(jq -r '.fallbackAll' "$sel")
+            fanout=$(jq -r '.fanout' "$plan")
+            shards=$(jq -r '.shardCount' "$plan")
+            est_total=$(jq -r '.estimatedTotalSeconds' "$plan")
+            est_max=$(jq -r '.estimatedMaxShardSeconds' "$plan")
+            mode=$([ "$fanout" = "true" ] && echo "fan-out" || echo "in-place")
+
+            echo "[$sha | $label] tests=$tests redist=$redist fallback=$fallback mode=$mode shards=$shards estTotal=${est_total}s estMax=${est_max}s"
+            echo "| \`$sha\` | $label | $tests | $redist | $fallback | $mode | $shards | ${est_total}s | ${est_max}s |" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          verify_pr b7dbcb92 "#57555 NetAnalyzers"
+          verify_pr 5234ca42 "#57402 Containers"
+          verify_pr 3f3731e5 "#57422 StaticWebAssets .targets"
+          verify_pr 6342211a "#57629 CLI + dotnet.Tests"
+          verify_pr aa736975 "#57522 Cli.Utils transitive"
+          verify_pr ac28b5ef "#57371 src/Tasks/Common Compile Include"
+
+          # Soundness assertions for each real PR
+          jq -e '(.affectedTestProjects | length) == 1 and .requiresRedistBuild == false and (.affectedTestProjects | index("src/Microsoft.CodeAnalysis.NetAnalyzers/tests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests/Microsoft.CodeAnalysis.NetAnalyzers.UnitTests.csproj") != null)' "$tmp_dir/b7dbcb92.sel.json" > /dev/null
+          jq -e '(.affectedTestProjects | length) == 2 and .requiresRedistBuild == true' "$tmp_dir/5234ca42.sel.json" > /dev/null
+          jq -e '.fanout == false and (.inPlaceCommands | length) == 2' "$tmp_dir/5234ca42.plan.json" > /dev/null
+          jq -e '(.affectedTestProjects | index("test/Microsoft.NET.Sdk.StaticWebAssets.Tests/Microsoft.NET.Sdk.StaticWebAssets.Tests.csproj") != null) and (.affectedTestProjects | index("test/Microsoft.NET.Sdk.Razor.Tests/Microsoft.NET.Sdk.Razor.Tests.csproj") != null) and (.affectedTestProjects | index("test/Microsoft.NET.Sdk.BlazorWebAssembly.Tests/Microsoft.NET.Sdk.BlazorWebAssembly.Tests.csproj") != null) and (.affectedTestProjects | index("test/Microsoft.NET.Sdk.Web.Tests/Microsoft.NET.Sdk.Web.Tests.csproj") != null)' "$tmp_dir/3f3731e5.sel.json" > /dev/null
+          jq -e '(.affectedTestProjects | index("test/dotnet.Tests/dotnet.Tests.csproj") != null) and (.affectedTestProjects | index("test/dotnet-aot.Tests/dotnet-aot.Tests.csproj") != null)' "$tmp_dir/6342211a.sel.json" > /dev/null
+          jq -e '(.affectedTestProjects | index("test/Microsoft.DotNet.Cli.Utils.Tests/Microsoft.DotNet.Cli.Utils.Tests.csproj") != null) and (.affectedTestProjects | index("test/dotnet.Tests/dotnet.Tests.csproj") != null) and (.affectedTestProjects | index("test/dotnet-aot.Tests/dotnet-aot.Tests.csproj") != null) and (.affectedTestProjects | index("test/Microsoft.NET.Build.Containers.UnitTests/Microsoft.NET.Build.Containers.UnitTests.csproj") != null) and (.affectedTestProjects | index("test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj") != null)' "$tmp_dir/aa736975.sel.json" > /dev/null
+          jq -e '(.affectedSourceProjects | index("src/Tasks/Microsoft.NET.Build.Tasks/Microsoft.NET.Build.Tasks.csproj") != null) and (.affectedSourceProjects | index("src/Tasks/Microsoft.NET.Build.Extensions.Tasks/Microsoft.NET.Build.Extensions.Tasks.csproj") != null) and (.affectedTestProjects | index("test/Microsoft.NET.Build.Tasks.Tests/Microsoft.NET.Build.Tasks.Tests.csproj") != null) and (.affectedTestProjects | index("test/Microsoft.NET.Build.Extensions.Tasks.Tests/Microsoft.NET.Build.Extensions.Tasks.Tests.csproj") != null) and (.affectedTestProjects | index("test/Microsoft.NET.Build.Tests/Microsoft.NET.Build.Tests.csproj") != null)' "$tmp_dir/ac28b5ef.sel.json" > /dev/null
+
+          # Edge-case soundness assertions: docs-only, global fallback, unknown fail-safe, TaskBase.cs, HelloWorld TestAsset
+          ./.dotnet/dotnet run scripts/SelectAffectedTests.cs -- --changed-files "README.md;.agents/skills/run-tests/SKILL.md" --output-json "$tmp_dir/docs.sel.json" --quiet
+          jq -e '(.affectedTestProjects | length) == 0 and .requiresRedistBuild == false and .fallbackAll == false' "$tmp_dir/docs.sel.json" > /dev/null
+
+          ./.dotnet/dotnet run scripts/SelectAffectedTests.cs -- --changed-files "Directory.Packages.props" --output-json "$tmp_dir/global.sel.json" --quiet
+          jq -e '.fallbackAll == true and .requiresRedistBuild == true and (.affectedTestProjects | length) == 68' "$tmp_dir/global.sel.json" > /dev/null
+
+          ./.dotnet/dotnet run scripts/SelectAffectedTests.cs -- --changed-files "unknown_area/Foo.cs" --output-json "$tmp_dir/unknown.sel.json" --quiet
+          jq -e '.fallbackAll == true and (.affectedTestProjects | length) == 68' "$tmp_dir/unknown.sel.json" > /dev/null
+
+          ./.dotnet/dotnet run scripts/SelectAffectedTests.cs -- --changed-files "src/Tasks/Common/TaskBase.cs" --output-json "$tmp_dir/taskbase.sel.json" --quiet
+          jq -e '(.affectedSourceProjects | length) == 4 and (.affectedTestProjects | index("test/Compatibility/ApiCompat/Microsoft.DotNet.ApiCompat.Tests/Microsoft.DotNet.ApiCompat.Tests.csproj") != null) and (.affectedTestProjects | index("test/Compatibility/GenAPI/Microsoft.DotNet.GenAPI.Tests/Microsoft.DotNet.GenAPI.Tests.csproj") != null)' "$tmp_dir/taskbase.sel.json" > /dev/null
+
+          ./.dotnet/dotnet run scripts/SelectAffectedTests.cs -- --changed-files "test/TestAssets/TestProjects/HelloWorld/HelloWorld.csproj" --output-json "$tmp_dir/asset.sel.json" --quiet
+          jq -e '(.affectedTestProjects | length) == 8' "$tmp_dir/asset.sel.json" > /dev/null
+
+          # Verify ChmodPublishDir uses '+' batching and AspNetSdkTest gates binlog emission cleanly
+          grep -Fq 'find $(OutputPath) -type d -exec chmod 755 {} +' src/Layout/redist/targets/GenerateLayout.targets
+          grep -Fq 'find $(OutputPath) -type f -exec chmod 644 {} +' src/Layout/redist/targets/GenerateLayout.targets
+          grep -Fq '#if GENERATE_MSBUILD_LOGS' test/Microsoft.NET.TestFramework.MSTest/AspNetSdkTest.cs
+          ! grep -Fq '#if !GENERATE_MSBUILD_LOGS' test/Microsoft.NET.TestFramework.MSTest/AspNetSdkTest.cs
+
+          echo "ALL VERIFICATION ASSERTIONS PASSED!"
