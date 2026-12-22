@@ -128,6 +128,10 @@ jobs:
           target_path="$2"
           nuget_mode="$3"   # stock | offline
           cache_mode="$4"   # cold | warm
+          test_filter="${5-__DEFAULT__}"
+          if [ "$test_filter" = "__DEFAULT__" ]; then
+            test_filter="$TEST_FILTER"
+          fi
 
           results_dir="$RUNNER_TEMP/bench-results/$label"
           mkdir -p "$results_dir"
@@ -139,6 +143,7 @@ jobs:
             rm -rf artifacts/.nuget/packages
             mkdir -p artifacts/.nuget/packages
           fi
+          rm -rf artifacts/.nuget/NuGetFallbackFolder
 
           # Reset test execution directory while keeping the 5 required root files
           rm -rf artifacts/tmp/Debug/testing
@@ -164,6 +169,11 @@ jobs:
           echo "=== Running $label (nuget=$nuget_mode, cache=$cache_mode) ==="
           echo "Pre-run artifacts/.nuget/packages: $(du -sh artifacts/.nuget/packages 2>/dev/null || echo '0')"
 
+          filter_args=()
+          if [ -n "$test_filter" ]; then
+            filter_args=(--filter "$test_filter")
+          fi
+
           start_ms=$(date +%s%3N)
           set +e
           NUGET_HTTP_CACHE_PATH="$http_cache" \
@@ -171,7 +181,7 @@ jobs:
           NUGET_SCRATCH="$scratch_dir" \
           DOTNET_CLI_HOME="$cli_home" \
           ./.dotnet/dotnet exec "$target_path" \
-            --filter "$TEST_FILTER" \
+            "${filter_args[@]}" \
             --report-trx \
             --report-trx-filename "$label.trx" \
             --results-directory "$results_dir" \
@@ -363,15 +373,36 @@ jobs:
             "offline" \
             "warm"
 
-      - name: "Win B2: MethodLevel + Warm Test NuGet Cache (stock 25-feed NuGet.config)"
+      - name: "Bonus: Microsoft.NET.Restore.Tests (Cold vs Warm vs Offline vs MethodLevel)"
         shell: bash
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/run_bench.sh" \
-            "win-b2-methodlevel-stock" \
-            "${{ steps.build-tests-classlevel.outputs.target_path }}" \
-            "stock" \
-            "warm"
+          restore_proj="test/Microsoft.NET.Restore.Tests/Microsoft.NET.Restore.Tests.csproj"
+          ./.dotnet/dotnet build "$restore_proj" -c Debug --nologo
+          restore_dll=$(./.dotnet/dotnet msbuild "$restore_proj" -nologo -getProperty:TargetPath -p:Configuration=Debug | tr -d '\r')
+          echo "Restore tests DLL: $restore_dll"
+
+          # Move Build.Tests frozen cache aside so Restore.Tests cold baseline starts completely cold
+          mv artifacts/.nuget/packages "$RUNNER_TEMP/saved-build-test-pkgs"
+
+          "$RUNNER_TEMP/run_bench.sh" "restore-baseline-cold" "$restore_dll" "stock" "cold" ""
+          echo "Restore.Tests top 10 package dirs:"
+          du -sh artifacts/.nuget/packages/* 2>/dev/null | sort -hr | head -n 10 || true
+
+          "$RUNNER_TEMP/run_bench.sh" "restore-win-a1-warm-stock" "$restore_dll" "stock" "warm" ""
+          "$RUNNER_TEMP/run_bench.sh" "restore-win-a2-frozen-offline" "$restore_dll" "offline" "warm" ""
+
+          ./.dotnet/dotnet build "$restore_proj" \
+            -c Debug --nologo --no-restore --no-incremental \
+            -p:MSTestParallelizeScope=MethodLevel \
+            -p:TreatWarningsAsErrors=false
+          grep -rn "Parallelize" artifacts/obj/ | grep -i "Microsoft.NET.Restore.Tests" || true
+
+          "$RUNNER_TEMP/run_bench.sh" "restore-win-b-methodlevel-offline" "$restore_dll" "offline" "warm" ""
+
+          # Restore original Build.Tests package folder
+          rm -rf artifacts/.nuget/packages
+          mv "$RUNNER_TEMP/saved-build-test-pkgs" artifacts/.nuget/packages
 
       - name: Print final comparison summary
         if: always()
