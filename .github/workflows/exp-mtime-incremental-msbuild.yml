@@ -342,6 +342,13 @@ jobs:
               ran = len(re.findall(rf'Target "{re.escape(t)}" in file ', text))
               print(f"  {t}: ran={ran}, skipped_up_to_date={skipped_utd}, skipped_cond={skipped_cond}")
 
+          # Report why targets rebuilt (if any) for CoreCompile and incremental layout targets.
+          reasons = re.findall(r'(?:Building target "(?:CoreCompile|_LayoutBundledComponentsIncrementally|_ExtractBundledArchivesIncrementally|_GenerateRoslynAppHosts|_GenerateMSBuildAppHost)"[^\n]*\n(?:[^\n]*\n){0,3})', text)
+          if reasons:
+              print(f"\n=== Target Rebuild Reasons (showing up to 25 of {len(reasons)}) ===")
+              for r in reasons[:25]:
+                  print("  " + " | ".join(x.strip() for x in r.strip().splitlines()))
+
           # Print top entries from Project Performance Summary and Target Performance Summary.
           for header in ("Project Performance Summary:", "Target Performance Summary:"):
               idx = text.rfind(header)
@@ -361,11 +368,15 @@ jobs:
           PY
 
           echo ""
-          echo "=== Verify artifacts/bin/redist/Debug/dotnet/dotnet ==="
-          DOTNET_CLI_HOME="/tmp/exp4-cli-home" \
-            ./artifacts/bin/redist/Debug/dotnet/dotnet --version
-          DOTNET_CLI_HOME="/tmp/exp4-cli-home" \
-            ./artifacts/bin/redist/Debug/dotnet/dotnet --help | head -n 5
+          echo "=== Verify live-built artifacts/bin/redist/Debug/dotnet/dotnet (from /tmp to bypass repo global.json) ==="
+          BUILT_DOTNET="${GITHUB_WORKSPACE}/artifacts/bin/redist/Debug/dotnet/dotnet"
+          (cd /tmp && DOTNET_CLI_HOME="/tmp/exp4-cli-home" "$BUILT_DOTNET" --version)
+          HELP_OUT=$(cd /tmp && DOTNET_CLI_HOME="/tmp/exp4-cli-home" "$BUILT_DOTNET" help | head -n 6)
+          echo "$HELP_OUT"
+          if [[ "${{ steps.mode.outputs.is_incremental }}" == "true" ]]; then
+            echo "$HELP_OUT" | grep -F "[EXP4-MTIME-INCREMENTAL-OK]"
+            echo "VERIFIED: Live-built SDK reflects Phase 2 transitive PR change!"
+          fi
 
           echo ""
           echo "=== Disk usage breakdown ==="

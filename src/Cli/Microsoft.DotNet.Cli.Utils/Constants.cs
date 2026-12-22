@@ -69,4 +69,6 @@ public static class Constants
 
     public static readonly string RestoreInteractiveOption = "--interactive";
     public static readonly string workloadSetVersionFileName = "workloadVersion.txt";
+
+    public const string Exp4IncrementalBuildMarker = "[EXP4-MTIME-INCREMENTAL-OK]";
 }
