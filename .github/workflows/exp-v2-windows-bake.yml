@@ -1,0 +1,233 @@
+name: "Exp v2: Windows ORAS Bake"
+
+on:
+  push:
+    branches:
+      - 'exp/gha-v2-windows-oras'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  DOTNET_CLI_TELEMETRY_SESSIONID: gha-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+  DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: '0'
+  DOTNET_SYSTEM_NET_SECURITY_NOREVOCATIONCHECKBYDEFAULT: 'true'
+
+jobs:
+  probe:
+    if: contains(github.event.head_commit.message, '[probe]')
+    name: Probe (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - windows-2025-vs2026
+          - windows-latest
+    steps:
+      - name: Enable git longpaths (and check OS LongPathsEnabled)
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          $lp = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name 'LongPathsEnabled' -ErrorAction SilentlyContinue).LongPathsEnabled
+          Write-Host "OS LongPathsEnabled=$lp"
+
+      - name: Checkout (shallow)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Probe hardware, drives, VS/MSBuild, and tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Write-Host "=== OS & Hardware ==="
+          Write-Host "ImageOS=$env:ImageOS  ImageVersion=$env:ImageVersion"
+          Write-Host "CPUs=$([Environment]::ProcessorCount)"
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host ("RAM Total={0:N1} GB, Free={1:N1} GB" -f ($os.TotalVisibleMemorySize/1MB), ($os.FreePhysicalMemory/1MB))
+          Write-Host "GITHUB_WORKSPACE=$env:GITHUB_WORKSPACE"
+          Write-Host "RUNNER_TEMP=$env:RUNNER_TEMP"
+          Write-Host "TEMP=$env:TEMP"
+
+          Write-Host "`n=== Drives ==="
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Root, @{n='UsedGB';e={[math]::Round($_.Used/1GB,2)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,2)}} -AutoSize
+
+          Write-Host "`n=== Visual Studio & MSBuild ==="
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            & $vswhere -all -prerelease -products * -format json | Out-Host
+            $msb = & $vswhere -all -prerelease -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" | Select-Object -First 1
+            Write-Host "Discovered MSBuild.exe: $msb"
+            if ($msb -and (Test-Path $msb)) {
+              & $msb -version -nologo
+            }
+          } else {
+            Write-Host "vswhere not found"
+          }
+          Write-Host "--- eng/print-full-msbuild-path.ps1 ---"
+          try {
+            $fullMsb = & "$env:GITHUB_WORKSPACE\eng\print-full-msbuild-path.ps1"
+            Write-Host "print-full-msbuild-path output: $fullMsb"
+          } catch {
+            Write-Host "print-full-msbuild-path FAILED: $_"
+          }
+
+          Write-Host "`n=== Preinstalled Tools ==="
+          foreach ($tool in @('tar', 'zstd', 'oras', 'python', 'python3', '7z', 'curl.exe', 'git', 'pwsh')) {
+            $cmd = Get-Command $tool -ErrorAction SilentlyContinue
+            if ($cmd) {
+              Write-Host ("{0,-10}: {1}" -f $tool, $cmd.Source)
+            } else {
+              Write-Host ("{0,-10}: NOT FOUND" -f $tool)
+            }
+          }
+          Write-Host "tar --version:"
+          tar --version
+          if (Get-Command zstd -ErrorAction SilentlyContinue) { zstd --version }
+          if (Get-Command oras -ErrorAction SilentlyContinue) { oras version }
+          if (Get-Command python -ErrorAction SilentlyContinue) { python --version }
+
+          Write-Host "`n=== Defender Status (BEFORE) ==="
+          try {
+            $mp = Get-MpComputerStatus
+            Write-Host "RealTimeProtectionEnabled=$($mp.RealTimeProtectionEnabled) BehaviorMonitorEnabled=$($mp.BehaviorMonitorEnabled) IoavProtectionEnabled=$($mp.IoavProtectionEnabled)"
+            $pref = Get-MpPreference
+            Write-Host "DisableRealtimeMonitoring=$($pref.DisableRealtimeMonitoring)"
+            Write-Host "ExclusionPath=$($pref.ExclusionPath -join '; ')"
+          } catch {
+            Write-Host "Get-Mp* error: $_"
+          }
+
+      - name: Benchmark Defender ON vs OFF (tar.zst extract + small-file write)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Install zstd if missing
+          if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) {
+            Write-Host "Installing zstd..."
+            choco install zstandard -y --no-progress | Out-Null
+            $env:PATH = "C:\ProgramData\chocolatey\bin;$env:PATH"
+          }
+          zstd --version
+
+          # Create a ~5,000-file tar.zst archive from repo src/ files + copies of real PE binaries from Windows
+          $stage = Join-Path $env:RUNNER_TEMP "bench-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $srcFiles = Get-ChildItem -Path "$env:GITHUB_WORKSPACE\src" -Recurse -File | Select-Object -First 3000
+          $i = 0
+          foreach ($f in $srcFiles) {
+            $sub = Join-Path $stage ("d" + ($i % 50))
+            if (-not (Test-Path $sub)) { New-Item -ItemType Directory -Force -Path $sub | Out-Null }
+            Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $sub ("f$i" + $f.Extension))
+            $i++
+          }
+          # Also add 200 DLLs from System32/dotnet (PE binaries trigger Defender heavily!)
+          $dlls = Get-ChildItem -Path "C:\Program Files\dotnet\shared\Microsoft.NETCore.App" -Recurse -Filter "*.dll" -ErrorAction SilentlyContinue | Select-Object -First 200
+          $peDir = Join-Path $stage "pe"
+          New-Item -ItemType Directory -Force -Path $peDir | Out-Null
+          $j = 0
+          foreach ($d in $dlls) {
+            Copy-Item -LiteralPath $d.FullName -Destination (Join-Path $peDir ("p$j.dll"))
+            $j++
+          }
+          Write-Host "Staged $i source files + $j PE DLLs"
+
+          $archive = Join-Path $env:RUNNER_TEMP "bench.tar.zst"
+          $swPack = [Diagnostics.Stopwatch]::StartNew()
+          cmd /c "tar --format=pax -C `"$stage`" -cf - . | zstd -T0 -3 -q -o `"$archive`""
+          if ($LASTEXITCODE -ne 0) { throw "pack failed with exit code $LASTEXITCODE" }
+          $swPack.Stop()
+          $szMB = [math]::Round((Get-Item $archive).Length / 1MB, 2)
+          Write-Host ("Packed {0} MB in {1:N2}s" -f $szMB, $swPack.Elapsed.TotalSeconds)
+
+          # Extract BEFORE Defender exclusion
+          $outBefore = Join-Path $env:RUNNER_TEMP "extract-before"
+          New-Item -ItemType Directory -Force -Path $outBefore | Out-Null
+          $swBefore = [Diagnostics.Stopwatch]::StartNew()
+          cmd /c "zstd -dc -T0 `"$archive`" | tar -C `"$outBefore`" -xf -"
+          if ($LASTEXITCODE -ne 0) { throw "extract before failed with exit code $LASTEXITCODE" }
+          $swBefore.Stop()
+          Write-Host ("Extract BEFORE Defender exclusion: {0:N2}s" -f $swBefore.Elapsed.TotalSeconds)
+
+          # Apply Defender exclusion + try disabling realtime monitoring
+          $swDef = [Diagnostics.Stopwatch]::StartNew()
+          $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Host "IsAdmin=$isAdmin"
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP, 'D:\a', 'C:\Users\runneradmin'
+            Write-Host "Add-MpPreference SUCCEEDED"
+          } catch {
+            Write-Host "Add-MpPreference FAILED: $_"
+          }
+          try {
+            Set-MpPreference -DisableRealtimeMonitoring $true
+            Write-Host "Set-MpPreference -DisableRealtimeMonitoring SUCCEEDED"
+          } catch {
+            Write-Host "Set-MpPreference -DisableRealtimeMonitoring FAILED: $_"
+          }
+          $swDef.Stop()
+          Write-Host ("Defender config took {0:N2}s" -f $swDef.Elapsed.TotalSeconds)
+
+          $mp2 = Get-MpComputerStatus
+          $pref2 = Get-MpPreference
+          Write-Host "AFTER: RealTimeProtectionEnabled=$($mp2.RealTimeProtectionEnabled) DisableRealtimeMonitoring=$($pref2.DisableRealtimeMonitoring)"
+          Write-Host "AFTER ExclusionPath: $($pref2.ExclusionPath -join '; ')"
+
+          # Extract AFTER Defender exclusion
+          $outAfter = Join-Path $env:RUNNER_TEMP "extract-after"
+          New-Item -ItemType Directory -Force -Path $outAfter | Out-Null
+          $swAfter = [Diagnostics.Stopwatch]::StartNew()
+          cmd /c "zstd -dc -T0 `"$archive`" | tar -C `"$outAfter`" -xf -"
+          if ($LASTEXITCODE -ne 0) { throw "extract after failed with exit code $LASTEXITCODE" }
+          $swAfter.Stop()
+          Write-Host ("Extract AFTER Defender exclusion:  {0:N2}s (speedup={1:N2}x)" -f $swAfter.Elapsed.TotalSeconds, ($swBefore.Elapsed.TotalSeconds / [math]::Max(0.01, $swAfter.Elapsed.TotalSeconds)))
+
+          # Verify pax sub-second mtime preservation on Windows tar
+          $origFile = Get-Item (Join-Path $peDir "p0.dll")
+          $restFile = Get-Item (Join-Path $outAfter "pe\p0.dll")
+          Write-Host ("Mtime check: orig={0} rest={1} exact={2}" -f $origFile.LastWriteTimeUtc.Ticks, $restFile.LastWriteTimeUtc.Ticks, ($origFile.LastWriteTimeUtc.Ticks -eq $restFile.LastWriteTimeUtc.Ticks))
+
+      - name: Test ORAS install + ghcr.io push/pull smoke test
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $swInstall = [Diagnostics.Stopwatch]::StartNew()
+          $orasDir = Join-Path $env:RUNNER_TEMP "oras-bin"
+          New-Item -ItemType Directory -Force -Path $orasDir | Out-Null
+          $orasVer = "1.2.2"
+          $orasZip = Join-Path $env:RUNNER_TEMP "oras.zip"
+          Invoke-WebRequest -Uri "https://github.com/oras-project/oras/releases/download/v${orasVer}/oras_${orasVer}_windows_amd64.zip" -OutFile $orasZip -UseBasicParsing
+          Expand-Archive -Path $orasZip -DestinationPath $orasDir -Force
+          $orasExe = Join-Path $orasDir "oras.exe"
+          $swInstall.Stop()
+          Write-Host ("ORAS installed in {0:N2}s" -f $swInstall.Elapsed.TotalSeconds)
+          & $orasExe version
+
+          $env:GH_TOKEN | & $orasExe login ghcr.io -u $env:GITHUB_ACTOR --password-stdin
+
+          $archive = Join-Path $env:RUNNER_TEMP "bench.tar.zst"
+          $tag = "ghcr.io/lbussell/dotnet-sdk-v2-win:probe-$($env:ImageOS)"
+          Push-Location $env:RUNNER_TEMP
+          $swPush = [Diagnostics.Stopwatch]::StartNew()
+          & $orasExe push $tag "bench.tar.zst:application/vnd.dotnet.sdk.layer.tar+zstd"
+          $swPush.Stop()
+          $szMB = [math]::Round((Get-Item $archive).Length / 1MB, 2)
+          Write-Host ("ORAS push {0} MB -> {1} in {2:N2}s ({3:N1} MB/s)" -f $szMB, $tag, $swPush.Elapsed.TotalSeconds, ($szMB / [math]::Max(0.01, $swPush.Elapsed.TotalSeconds)))
+
+          $pullDir = Join-Path $env:RUNNER_TEMP "oras-pull"
+          New-Item -ItemType Directory -Force -Path $pullDir | Out-Null
+          $swPull = [Diagnostics.Stopwatch]::StartNew()
+          & $orasExe pull $tag -o $pullDir
+          $swPull.Stop()
+          Write-Host ("ORAS pull {0} MB <- {1} in {2:N2}s ({3:N1} MB/s)" -f $szMB, $tag, $swPull.Elapsed.TotalSeconds, ($szMB / [math]::Max(0.01, $swPull.Elapsed.TotalSeconds)))
+          Pop-Location
