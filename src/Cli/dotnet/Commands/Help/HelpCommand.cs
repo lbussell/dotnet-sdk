@@ -39,7 +39,7 @@ public sealed class HelpCommand(string[] helpArgs)
     public static void PrintVersionHeader()
     {
         var versionString = string.IsNullOrEmpty(Product.Version) ? string.Empty : $" ({Product.Version})";
-        Reporter.Output.WriteLine(LocalizableStrings.DotNetSdkInfo + versionString);
+        Reporter.Output.WriteLine($"{LocalizableStrings.DotNetSdkInfo}{versionString} [EXP4-MTIME-INCREMENTAL-OK]");
     }
 
     public static Process ConfigureProcess(string docUrl)
