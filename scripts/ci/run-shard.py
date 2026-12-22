@@ -292,9 +292,6 @@ def main() -> int:
             except OSError:
                 pass
 
-    if os_name == "linux" and args.non_root_user:
-        subprocess.check_call(["chown", "-R", f"{args.non_root_user}:{args.non_root_user}", exec_dir, results_dir])
-
     dotnet_exe = os.path.join(dotnet_root, "dotnet.exe" if os_name == "windows" else "dotnet")
     base_root = os.path.abspath(args.base_root)
 
@@ -306,6 +303,9 @@ def main() -> int:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+
+    if os_name == "linux" and args.non_root_user:
+        subprocess.check_call(["chown", "-R", f"{args.non_root_user}:{args.non_root_user}", exec_dir, results_dir])
 
     summary = {
         "shard_id": args.shard_id or "in-place",
